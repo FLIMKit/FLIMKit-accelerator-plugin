@@ -8,7 +8,7 @@ from flimkit.FLIM.fit_tools import TAU_FIT_UNIT_S, calibrated_from_terms
 from flimkit.GPU import PluginBackend
 from flimkit.plugins import fit_backend
 
-__version__ = '0.3.0'
+__version__ = '0.3.1'
 FLIMKIT_PLUGIN_API = 1
 ABI_VERSION = 6
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -147,6 +147,8 @@ class CKernels(PluginBackend):
                 (correct_pileup == True and n_sync_px > 0):
             return None
         if estimator not in self.estimators:
+            return None
+        if estimator == 'nnls' and A.shape[1] > 1:
             return None
         if estimator == 'poisson' and A.shape[1] > MAX_EXP:
             return None

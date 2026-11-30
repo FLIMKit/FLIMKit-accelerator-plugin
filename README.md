@@ -2,7 +2,7 @@
 
 A [FLIMKit](https://github.com/FLIMKit/FLIMKit) fit backend written in C and loaded with `ctypes`, registered through the `@fit_backend` add-on hook. There is a CUDA build of the free-lifetime kernel as well, used when nvcc was on PATH at build time and a card is present.
 
-It runs fixed-lifetime per-pixel fits: background subtraction, projection onto the fixed-lifetime basis, clamped amplitudes and the χ² terms, one pixel per loop iteration, on every core. The maps match FLIMKit's own CPU path to rounding (about 1e-15 relative). On a synthetic 512×512×256 stack with 4 threads it took 1–3 s against 50–56 s for FLIMKit's CPU path (19–51× across runs on a shared machine). It has not been compared against FLIMKit's GPU backends yet.
+It runs fixed-lifetime per-pixel fits: background subtraction, projection onto the fixed-lifetime basis, clamped amplitudes and the χ² terms, one pixel per loop iteration, on every core. Clamping a projection is only NNLS when there is one component, so the projection runs for one-component fits and declines the rest, which FLIMKit then solves exactly. With two components the clamped projection disagreed with FLIMKit's CPU path on 43 % of the pixels of a 512×512 pigskin tissue image, by up to 22.8 against a median amplitude of 2.6. One-component maps match FLIMKit's CPU path to rounding (about 1e-15 relative). On a synthetic 512×512×256 stack with 4 threads it took 1–3 s against 50–56 s for FLIMKit's CPU path (19–51× across runs on a shared machine). It has not been compared against FLIMKit's GPU backends yet.
 
 It also runs FLIMKit's Poisson fixed-lifetime fit, which is FLIMKit's default estimator now: amplitudes and a constant offset by maximum likelihood, EM over the non-zero bins, one pixel per loop iteration. FLIMKit asks the backend first and uses its own numba fit when the backend declines, which it does for more than three components. On a tissue tile (201,913 pixels, 528 bins, three components) on a 10-core Mac the C kernel took 0.70 s against 1.37 s for FLIMKit's numba fit, and the maps agree to 1e-11 relative. `kernels.cu` has the same kernel for an NVIDIA card. On an RTX A5000 with CUDA 12.1 it builds without warnings and agrees with the C kernel to 1e-15 of the photon count, but it is slower: 1.21 s against 0.30 s for 200,000 pixels at 13 photons each, and 0.99 s against 0.14 s for 100,000 pixels at 300 photons each (synthetic data, three components, 528 bins). The C figures are on 48 threads of a Threadripper PRO 7965WX. 
 
@@ -14,7 +14,8 @@ Requires a FLIMKit with the `@fit_backend` hook.
 
 | File | What it does |
 |---|---|
-| `flimkit_accelerator_plugin/fixed_tau.c` | The kernel |
+| `flimkit_accelerator_plugin/kernels.c` | The C kernels: fixed lifetime, Poisson fixed lifetime and free lifetime |
+| `flimkit_accelerator_plugin/kernels.cu` | The CUDA build of the free-lifetime and Poisson kernels |
 | `flimkit_accelerator_plugin/__init__.py` | Finds the shared library next to itself, declares its argument types, and wraps it as a backend whose `batch_fixed_tau` fills FLIMKit's maps |
 | `build.py` | Compiles the library for this machine and, with `--install`, copies the plugin folder into `~/.flimkit/plugins/` |
 
@@ -54,7 +55,7 @@ It has to be installed as a folder, not as a wheel. Python cannot load compiled 
 
 ## What it covers
 
-**Fixed lifetime.** Only the plain case: no fit window, background profile or pile-up correction. Everything else returns `None`, which hands the fit back to FLIMKit: to the GPU backend this one displaced, or to the CPU.
+**Fixed lifetime.** The Poisson estimator up to three components, and the `nnls` projection for one component, with or without a fit window. A time-varying background, pile-up correction, `nnls` with two or more components and anything else returns `None`, which hands the fit back to FLIMKit: to the GPU backend this one displaced, or to the CPU.
 
 **Free lifetime**, up to three exponentials, including a fit window and pile-up correction of the data. It takes FLIMKit's incomplete-decay term, a laser pulse period that adds the decay left over from earlier pulses, and advertises that with `free_tau_rep_period`, so FLIMKit only sends a period to a build that models it. It declines a time-varying background, pile-up folded into the model, and more than three components. It is the same projected Levenberg-Marquardt as FLIMKit's numba kernel, step for step, so the two agree: on 16,384 pixels at 256 bins the lifetime, amplitude, fraction and χ² maps match to 1e-14 relative, and kernel against kernel on the same inputs the parameters sit 1.7e-12 apart with identical iteration counts.
 
@@ -66,7 +67,7 @@ One-exponential scans and distribution fits are left to FLIMKit.
 | Free lifetime, FLIMKit | numba | 19.2 |
 | Free lifetime, CUDA build | see below, slower than C on a 48-core box | |
 
-That is the pattern for adding more kernels: write the C, add a method on `CFixedTau` with the signature in `flimkit/GPU/_base.py`, and decline the cases you have not covered.
+That is the pattern for adding more kernels: write the C, add a method on `CKernels` with the signature in `flimkit/GPU/_base.py`, and decline the cases you have not covered.
 
 To compare it against the built-in backends without uninstalling it, set `FLIMKIT_FIT_BACKEND` to `cuda`, `mlx`, `cpu` or `accelerator`.
 
