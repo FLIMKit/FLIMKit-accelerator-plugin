@@ -148,6 +148,8 @@ class CKernels(PluginBackend):
             return None
         if estimator not in self.estimators:
             return None
+        if estimator == 'nnls' and A.shape[1] > 1:
+            return None
         if estimator == 'poisson' and A.shape[1] > MAX_EXP:
             return None
         ny, nx, n_bins = stack.shape
