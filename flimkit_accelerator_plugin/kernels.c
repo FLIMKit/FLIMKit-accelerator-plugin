@@ -267,7 +267,7 @@ static void nnls_chunk(void *work, void *local, int64_t lo, int64_t hi)
     for (int64_t p = lo; p < hi; p++) {
         load_row(g->stack, g->dtype, g->pix[p], n_bins, row);
         if (fit_pixel(row, n_bins, g->idx, g->n_idx, g->a, g->n_exp, g->tvb, g->has_tvb,
-                      g->solvers, g->n_sub, g->gram, g->n_sync, scratch, y,
+                      g->solvers, g->n_sub, g->gram, g->n_sync, scratch, y, 1,
                       g->coeffs + p * n_cols, g->bg + p, g->numerator + p,
                       g->expected + p, g->valid + p) != 0)
             g->pileup_failed = 1;

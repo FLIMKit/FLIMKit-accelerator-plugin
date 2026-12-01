@@ -174,14 +174,10 @@ class CKernels(PluginBackend):
         args = [flat.ctypes.data, DTYPES[flat.dtype], n_bins, pix, n, idx, idx.size, a, n_exp,
                 tvb, has_tvb, np.ascontiguousarray(solvers), solvers.shape[0] // n_cols,
                 np.ascontiguousarray(gram), n_sync, coeffs, bg, numerator, expected, valid]
-        rc = -4
-        if self._cuda is not None:
-            rc = self._cuda.flimkit_cu_fixed_tau_nnls(*(args + [int(self.block_bytes())]))
-            if rc != 0 and rc != -3:
-                print('  [per-pixel] add-on CUDA nnls fit failed (' + str(rc)
-                      + '), using the C kernel')
-        if rc != 0 and rc != -3:
-            rc = self._lib.flimkit_c_fixed_tau_nnls(*args)
+        # C, not CUDA: with the background median the C kernel was faster on a
+        # 48-core machine with an RTX A5000 (pigskin 1M pixels: 0.32 s, CUDA 0.76 s)
+        # shortcut: one machine measured; revisit when misha's timings are in
+        rc = self._lib.flimkit_c_fixed_tau_nnls(*args)
         if rc == -3:
             raise ValueError('coates_pileup_correction needs the excitation-pulse count N_sync; '
                              'N_sync must exceed the photon count.')

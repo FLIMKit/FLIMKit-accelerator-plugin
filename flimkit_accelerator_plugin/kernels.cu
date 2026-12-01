@@ -694,7 +694,27 @@ done:
 #include <string.h>
 #include "nnls_core.h"
 
-__global__ void nnls_kernel(const void *stage, int64_t dtype, int64_t n_bins, int64_t part,
+/* block rows (row-major, the image's dtype) -> bin-major doubles, through a
+ * 32 x 32 shared tile so both the read and the write are coalesced */
+__global__ void transpose_kernel(const void *stage, int64_t dtype, int64_t n_bins, int64_t part,
+                                 int64_t st, double *row)
+{
+    __shared__ double tile[32][33];
+    int64_t k0 = (int64_t)blockIdx.x * 32, p0 = (int64_t)blockIdx.y * 32;
+    for (int i = threadIdx.y; i < 32; i += blockDim.y) {
+        int64_t p = p0 + i, k = k0 + threadIdx.x;
+        if (p < part && k < n_bins)
+            tile[i][threadIdx.x] = read_bin(stage, dtype, p * n_bins + k);
+    }
+    __syncthreads();
+    for (int i = threadIdx.y; i < 32; i += blockDim.y) {
+        int64_t k = k0 + i, p = p0 + threadIdx.x;
+        if (p < part && k < n_bins)
+            row[k * st + p] = tile[threadIdx.x][i];
+    }
+}
+
+__global__ void nnls_kernel(int64_t n_bins, int64_t part, int64_t st,
                             const int64_t *idx, int64_t n_idx, const double *a, int64_t n_exp,
                             const double *tvb, int64_t has_tvb, const double *solvers,
                             int64_t n_sub, const double *gram, double n_sync, double *scratch,
@@ -705,10 +725,10 @@ __global__ void nnls_kernel(const void *stage, int64_t dtype, int64_t n_bins, in
     if (p >= part)
         return;
     int64_t n_cols = n_exp + 2 * has_tvb;
-    double *row = scratch + p * 3 * n_bins, *work = row + n_bins, *y = work + n_bins;
-    load_row(stage, dtype, p, n_bins, row);
+    /* scratch is three bin-major planes of n_bins x st: row, work, y */
+    double *row = scratch + p, *work = row + n_bins * st, *y = work + n_bins * st;
     if (fit_pixel(row, n_bins, idx, n_idx, a, n_exp, tvb, has_tvb, solvers, n_sub, gram,
-                  n_sync, work, y, coeffs + p * n_cols, bg + p, numerator + p, expected + p,
+                  n_sync, work, y, st, coeffs + p * n_cols, bg + p, numerator + p, expected + p,
                   valid + p) != 0)
         *failed = 1;
 }
@@ -809,8 +829,11 @@ extern "C" EXPORT int flimkit_cu_fixed_tau_nnls(
         CUCHECK(cudaMemsetAsync(d_out[s], 0, 8, stream[s]));
         CUCHECK(cudaMemcpyAsync(d_stage[s], h_stage[s], (size_t)(part * row_bytes),
                                 cudaMemcpyHostToDevice, stream[s]));
+        dim3 tgrid((unsigned)((n_bins + 31) / 32), (unsigned)((part + 31) / 32));
+        transpose_kernel<<<tgrid, dim3(32, 8), 0, stream[s]>>>(d_stage[s], dtype, n_bins, part,
+                                                              chunk, d_scratch[s]);
         nnls_kernel<<<(unsigned)((part + BLOCK - 1) / BLOCK), BLOCK, 0, stream[s]>>>(
-            d_stage[s], dtype, n_bins, part, d_idx, n_idx, d_a, n_exp, d_tvb, has_tvb,
+            n_bins, part, chunk, d_idx, n_idx, d_a, n_exp, d_tvb, has_tvb,
             d_solvers, n_sub, d_gram, n_sync, d_scratch[s], d_coeffs, d_bg, d_num, d_exp,
             d_valid, (int *)d_out[s]);
         CUCHECK(cudaGetLastError());

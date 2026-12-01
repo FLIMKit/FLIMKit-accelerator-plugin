@@ -7,7 +7,6 @@ import flimkit_accelerator_plugin as plugin
 from flimkit.FLIM.fitters import fit_per_pixel
 
 lib = plugin.load_library()
-cuda = plugin.load_cuda_library() if lib is not None else None
 pytestmark = pytest.mark.skipif(lib is None, reason='run build.py first')
 
 N_BINS = 128
@@ -71,10 +70,11 @@ def assertSameMaps(cpu, addon):
         assert np.array_equal(np.isnan(a), np.isnan(b)), key
         assert np.allclose(a, b, rtol=1e-9, atol=1e-12, equal_nan=True), key
 
-BACKENDS = ['c', pytest.param('cuda', marks=pytest.mark.skipif(cuda is None, reason='no CUDA'))]
+# batch_fixed_tau fits nnls on the C kernel; the CUDA kernel is tested directly
+BACKENDS = ['c']
 
 def backendFor(name):
-    return Spy(lib, cuda if name == 'cuda' else None)
+    return Spy(lib)
 
 @pytest.mark.parametrize('name', BACKENDS)
 @pytest.mark.parametrize('taus_ns,amps', [([0.5, 3.0], [0.6, 0.4]),
