@@ -41,7 +41,7 @@ def solversFor(A, idx, tvb):
     solvers, gram = subset_solvers(M)
     return M, np.ascontiguousarray(solvers), np.ascontiguousarray(gram)
 
-def runNnls(stack, A, pix=None, idx=None, tvb=None, n_sync=0.0, n_sub=None):
+def runNnls(stack, A, pix=None, idx=None, tvb=None, n_sync=0.0, n_sub=None, cuda=None, budget=1 << 28):
     n_rows, n_bins = stack.shape
     pix = np.arange(n_rows, dtype=np.int64) if pix is None else np.asarray(pix, dtype=np.int64)
     idx = np.arange(n_bins, dtype=np.int64) if idx is None else np.asarray(idx, dtype=np.int64)
@@ -57,10 +57,13 @@ def runNnls(stack, A, pix=None, idx=None, tvb=None, n_sync=0.0, n_sub=None):
     numerator = np.zeros(n)
     expected = np.zeros(n)
     valid = np.zeros(n, dtype=np.uint8)
-    rc = lib.flimkit_c_fixed_tau_nnls(
-        stack.ctypes.data, plugin.DTYPES[stack.dtype], n_bins, pix, n, idx, idx.size,
-        a, A.shape[1], t, 1 if tvb is not None else 0, solvers, n_sub, gram, float(n_sync),
-        coeffs, bg, numerator, expected, valid)
+    args = [stack.ctypes.data, plugin.DTYPES[stack.dtype], n_bins, pix, n, idx, idx.size,
+            a, A.shape[1], t, 1 if tvb is not None else 0, solvers, n_sub, gram, float(n_sync),
+            coeffs, bg, numerator, expected, valid]
+    if cuda is None:
+        rc = lib.flimkit_c_fixed_tau_nnls(*args)
+    else:
+        rc = cuda.flimkit_cu_fixed_tau_nnls(*(args + [budget]))
     return rc, coeffs, bg, numerator, expected, valid
 
 def cpuFit(row, A, idx, tvb=None, n_sync=0.0):

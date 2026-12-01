@@ -8,9 +8,9 @@
 #include <stdint.h>
 
 #if defined(__CUDACC__)
-#define HOSTDEV static __host__ __device__
+#define HOSTDEV static inline __host__ __device__
 #else
-#define HOSTDEV static
+#define HOSTDEV static inline
 #endif
 
 #define MAX_COLS 5

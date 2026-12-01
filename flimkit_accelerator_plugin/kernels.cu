@@ -5,6 +5,9 @@
  * outlasts the Windows display watchdog, and finished pixels drop out between
  * launches. The step sequence is the one in kernels.c, so the lifetimes match.
  *
+ * flimkit_cu_fixed_tau_nnls is the exact NNLS from kernels.c, sharing its
+ * per-pixel code through nnls_core.h; the image crosses once, in its own dtype.
+ *
  * flimkit_cu_fixed_tau_poisson is the Poisson maximum-likelihood fixed-lifetime
  * fit from kernels.c, one thread per pixel, run over pixels in bounded batches.
  *
@@ -685,5 +688,154 @@ done:
     cudaFree(d_num);
     cudaFree(d_exp);
     cudaFree(d_valid);
+    return rc;
+}
+
+#include <string.h>
+#include "nnls_core.h"
+
+__global__ void nnls_kernel(const void *stage, int64_t dtype, int64_t n_bins, int64_t part,
+                            const int64_t *idx, int64_t n_idx, const double *a, int64_t n_exp,
+                            const double *tvb, int64_t has_tvb, const double *solvers,
+                            int64_t n_sub, const double *gram, double n_sync, double *scratch,
+                            double *coeffs, double *bg, double *numerator, double *expected,
+                            uint8_t *valid, int *failed)
+{
+    int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= part)
+        return;
+    int64_t n_cols = n_exp + 2 * has_tvb;
+    double *row = scratch + p * 3 * n_bins, *work = row + n_bins, *y = work + n_bins;
+    load_row(stage, dtype, p, n_bins, row);
+    if (fit_pixel(row, n_bins, idx, n_idx, a, n_exp, tvb, has_tvb, solvers, n_sub, gram,
+                  n_sync, work, y, coeffs + p * n_cols, bg + p, numerator + p, expected + p,
+                  valid + p) != 0)
+        *failed = 1;
+}
+
+#define CUCHECK(call) do { if ((call) != cudaSuccess) { rc = -4; goto done; } } while (0)
+
+/* flimkit_c_fixed_tau_nnls on the GPU, same arguments plus budget_bytes for the
+ * device memory one block of pixels may use. The image crosses to the device
+ * once, in its own dtype, and only the rows in pix: the host gathers each block
+ * straight into a pinned buffer, and two streams overlap the copy and gather of
+ * one block with the fit of the other. Only the per-pixel results come back.
+ * Returns 0, -1 bad arguments, -3 n_sync <= a pixel's photons, -4 any CUDA failure. */
+extern "C" EXPORT int flimkit_cu_fixed_tau_nnls(
+    const void *stack, int64_t dtype, int64_t n_bins,
+    const int64_t *pix, int64_t n_pix,
+    const int64_t *idx, int64_t n_idx,
+    const double *a, int64_t n_exp,
+    const double *tvb, int64_t has_tvb,
+    const double *solvers, int64_t n_sub, const double *gram,
+    double n_sync,
+    double *coeffs, double *bg,
+    double *numerator, double *expected, uint8_t *valid,
+    int64_t budget_bytes)
+{
+    has_tvb = has_tvb == 1 ? 1 : 0;
+    int64_t n_cols = n_exp + 2 * has_tvb;
+    if (dtype_ok(dtype) == 0 || n_exp < 1 || n_cols > MAX_COLS || n_sub != (1 << n_cols) - 1
+            || n_idx < 1 || n_idx > n_bins)
+        return -1;
+    if (n_pix < 1)
+        return 0;
+    int rc = 0;
+    int64_t dsz = dtype == DT_F64 ? 8 : dtype == DT_U16 ? 2 : 4;
+    int64_t row_bytes = n_bins * dsz;
+    int64_t out_bytes = n_cols * 8 + 3 * 8 + 1;
+    int64_t per_pixel = row_bytes + 3 * n_bins * 8 + out_bytes;
+    int64_t chunk = budget_bytes / (2 * per_pixel);
+    if (chunk > n_pix)
+        chunk = n_pix;
+    if (chunk < BLOCK)
+        chunk = n_pix < BLOCK ? n_pix : BLOCK;
+    int64_t n_tvb = has_tvb == 1 ? n_idx : 1;
+    int64_t first_of[2] = {-1, -1}, part_of[2] = {0, 0};
+    cudaStream_t stream[2] = {NULL, NULL};
+    char *h_stage[2] = {NULL, NULL}, *h_out[2] = {NULL, NULL};
+    char *d_stage[2] = {NULL, NULL}, *d_out[2] = {NULL, NULL};
+    double *d_scratch[2] = {NULL, NULL};
+    int64_t *d_idx = NULL;
+    double *d_a = NULL, *d_tvb = NULL, *d_solvers = NULL, *d_gram = NULL;
+    size_t n_solv = (size_t)(n_sub * n_cols * n_idx);
+    CUCHECK(cudaMalloc(&d_idx, (size_t)n_idx * sizeof(int64_t)));
+    CUCHECK(cudaMalloc(&d_a, (size_t)(n_idx * n_exp) * sizeof(double)));
+    CUCHECK(cudaMalloc(&d_tvb, (size_t)n_tvb * sizeof(double)));
+    CUCHECK(cudaMalloc(&d_solvers, n_solv * sizeof(double)));
+    CUCHECK(cudaMalloc(&d_gram, (size_t)(n_cols * n_cols) * sizeof(double)));
+    CUCHECK(cudaMemcpy(d_idx, idx, (size_t)n_idx * sizeof(int64_t), cudaMemcpyHostToDevice));
+    CUCHECK(cudaMemcpy(d_a, a, (size_t)(n_idx * n_exp) * sizeof(double), cudaMemcpyHostToDevice));
+    CUCHECK(cudaMemcpy(d_tvb, tvb, (size_t)n_tvb * sizeof(double), cudaMemcpyHostToDevice));
+    CUCHECK(cudaMemcpy(d_solvers, solvers, n_solv * sizeof(double), cudaMemcpyHostToDevice));
+    CUCHECK(cudaMemcpy(d_gram, gram, (size_t)(n_cols * n_cols) * sizeof(double),
+                       cudaMemcpyHostToDevice));
+    for (int s = 0; s < 2; s++) {
+        CUCHECK(cudaStreamCreate(&stream[s]));
+        CUCHECK(cudaHostAlloc((void **)&h_stage[s], (size_t)(chunk * row_bytes), cudaHostAllocDefault));
+        CUCHECK(cudaHostAlloc((void **)&h_out[s], (size_t)(8 + chunk * out_bytes), cudaHostAllocDefault));
+        CUCHECK(cudaMalloc((void **)&d_stage[s], (size_t)(chunk * row_bytes)));
+        CUCHECK(cudaMalloc((void **)&d_out[s], (size_t)(8 + chunk * out_bytes)));
+        CUCHECK(cudaMalloc((void **)&d_scratch[s], (size_t)(chunk * 3 * n_bins) * sizeof(double)));
+    }
+    /* outputs per slot, packed in one pinned buffer so a single async copy brings
+     * them back: failed flag (8 bytes) | coeffs | bg | numerator | expected | valid */
+    for (int64_t b = 0, first = 0; first < n_pix || first_of[0] >= 0 || first_of[1] >= 0; b++) {
+        int s = (int)(b % 2);
+        if (first_of[s] >= 0) {
+            CUCHECK(cudaStreamSynchronize(stream[s]));
+            int64_t f = first_of[s], m = part_of[s];
+            char *o = h_out[s] + 8;
+            memcpy(coeffs + f * n_cols, o, (size_t)(m * n_cols) * 8);
+            memcpy(bg + f, o + chunk * n_cols * 8, (size_t)m * 8);
+            memcpy(numerator + f, o + chunk * (n_cols + 1) * 8, (size_t)m * 8);
+            memcpy(expected + f, o + chunk * (n_cols + 2) * 8, (size_t)m * 8);
+            memcpy(valid + f, o + chunk * (n_cols + 3) * 8, (size_t)m);
+            if (*(int *)h_out[s] != 0)
+                rc = -3;
+            first_of[s] = -1;
+        }
+        if (first >= n_pix)
+            continue;
+        int64_t part = n_pix - first < chunk ? n_pix - first : chunk;
+        for (int64_t p = 0; p < part; p++)
+            memcpy(h_stage[s] + p * row_bytes, (const char *)stack + pix[first + p] * row_bytes,
+                   (size_t)row_bytes);
+        char *d = d_out[s] + 8;
+        double *d_coeffs = (double *)d, *d_bg = (double *)(d + chunk * n_cols * 8);
+        double *d_num = (double *)(d + chunk * (n_cols + 1) * 8);
+        double *d_exp = (double *)(d + chunk * (n_cols + 2) * 8);
+        uint8_t *d_valid = (uint8_t *)(d + chunk * (n_cols + 3) * 8);
+        CUCHECK(cudaMemsetAsync(d_out[s], 0, 8, stream[s]));
+        CUCHECK(cudaMemcpyAsync(d_stage[s], h_stage[s], (size_t)(part * row_bytes),
+                                cudaMemcpyHostToDevice, stream[s]));
+        nnls_kernel<<<(unsigned)((part + BLOCK - 1) / BLOCK), BLOCK, 0, stream[s]>>>(
+            d_stage[s], dtype, n_bins, part, d_idx, n_idx, d_a, n_exp, d_tvb, has_tvb,
+            d_solvers, n_sub, d_gram, n_sync, d_scratch[s], d_coeffs, d_bg, d_num, d_exp,
+            d_valid, (int *)d_out[s]);
+        CUCHECK(cudaGetLastError());
+        CUCHECK(cudaMemcpyAsync(h_out[s], d_out[s], (size_t)(8 + chunk * out_bytes),
+                                cudaMemcpyDeviceToHost, stream[s]));
+        first_of[s] = first;
+        part_of[s] = part;
+        first += part;
+    }
+done:
+    for (int s = 0; s < 2; s++) {
+        if (stream[s] != NULL) {
+            cudaStreamSynchronize(stream[s]);
+            cudaStreamDestroy(stream[s]);
+        }
+        cudaFreeHost(h_stage[s]);
+        cudaFreeHost(h_out[s]);
+        cudaFree(d_stage[s]);
+        cudaFree(d_out[s]);
+        cudaFree(d_scratch[s]);
+    }
+    cudaFree(d_idx);
+    cudaFree(d_a);
+    cudaFree(d_tvb);
+    cudaFree(d_solvers);
+    cudaFree(d_gram);
     return rc;
 }

@@ -50,6 +50,10 @@ def load_cuda_library(path=None):
     lib.flimkit_cu_fixed_tau_poisson.argtypes = [f32, i64, i64, f64, i64, i64, f,
                                                  f64, f64, f64, f64, u8]
     lib.flimkit_cu_fixed_tau_poisson.restype = ctypes.c_int
+    lib.flimkit_cu_fixed_tau_nnls.argtypes = [ctypes.c_void_p, i64, i64, i64p, i64, i64p, i64,
+                                              f64, i64, f64, i64, f64, i64, f64, f, f64, f64,
+                                              f64, f64, u8, i64]
+    lib.flimkit_cu_fixed_tau_nnls.restype = ctypes.c_int
     return lib
 
 def load_library(path=None):
