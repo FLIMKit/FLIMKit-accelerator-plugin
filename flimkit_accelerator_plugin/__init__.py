@@ -116,14 +116,10 @@ class CKernels(PluginBackend):
     def batch_fixed_tau(self, stack, A, taus_fixed, min_photons, correct_pileup,
                         n_sync_px, progress_callback=None, tvb_profile=None,
                         fit_tvb=False, fit_idx=None, estimator='nnls', **kwargs):
-        if (fit_tvb == True and tvb_profile is not None) or \
-                (correct_pileup == True and n_sync_px > 0):
+        if estimator not in self.estimators or A.shape[1] > MAX_EXP:
             return None
-        if estimator not in self.estimators:
-            return None
-        if estimator == 'nnls' and A.shape[1] > 1:
-            return None
-        if estimator == 'poisson' and A.shape[1] > MAX_EXP:
+        if estimator == 'poisson' and ((fit_tvb == True and tvb_profile is not None) or
+                                       (correct_pileup == True and n_sync_px > 0)):
             return None
         ny, nx, n_bins = stack.shape
         n_exp = A.shape[1]
@@ -175,10 +171,17 @@ class CKernels(PluginBackend):
         numerator = np.empty(n)
         expected = np.empty(n)
         valid = np.empty(n, dtype=np.uint8)
-        rc = self._lib.flimkit_c_fixed_tau_nnls(
-            flat.ctypes.data, DTYPES[flat.dtype], n_bins, pix, n, idx, idx.size, a, n_exp,
-            tvb, has_tvb, np.ascontiguousarray(solvers), solvers.shape[0] // n_cols,
-            np.ascontiguousarray(gram), n_sync, coeffs, bg, numerator, expected, valid)
+        args = [flat.ctypes.data, DTYPES[flat.dtype], n_bins, pix, n, idx, idx.size, a, n_exp,
+                tvb, has_tvb, np.ascontiguousarray(solvers), solvers.shape[0] // n_cols,
+                np.ascontiguousarray(gram), n_sync, coeffs, bg, numerator, expected, valid]
+        rc = -4
+        if self._cuda is not None:
+            rc = self._cuda.flimkit_cu_fixed_tau_nnls(*(args + [int(self.block_bytes())]))
+            if rc != 0 and rc != -3:
+                print('  [per-pixel] add-on CUDA nnls fit failed (' + str(rc)
+                      + '), using the C kernel')
+        if rc != 0 and rc != -3:
+            rc = self._lib.flimkit_c_fixed_tau_nnls(*args)
         if rc == -3:
             raise ValueError('coates_pileup_correction needs the excitation-pulse count N_sync; '
                              'N_sync must exceed the photon count.')
