@@ -133,3 +133,18 @@ def test_uint16_stack_is_not_copied():
     assert maps is not None
     # maps and per-pixel outputs only; a float32 copy alone would be 2x the stack
     assert peak < 0.5 * stack.nbytes, peak
+
+@pytest.mark.parametrize('bad', [np.arange(-20, 100), np.array([5, 5, 6]), np.array([0.5, 1.5])])
+def test_bad_fit_window_is_refused(bad):
+    stack = makeStack([0.5, 3.0], [0.6, 0.4], seed=9)
+    A = np.ascontiguousarray(np.random.default_rng(1).random((N_BINS, 2)))
+    with pytest.raises(ValueError, match='fit_idx'):
+        plugin.CKernels(lib).batch_fixed_tau(stack, A, np.array([0.5e-9, 3e-9]), 50, False, 0,
+                                             fit_idx=bad)
+
+def test_bad_fit_window_is_refused_free_tau():
+    stack = makeStack([0.5, 3.0], [0.6, 0.4], seed=10)
+    with pytest.raises(ValueError, match='fit_idx'):
+        plugin.CKernels(lib).batch_free_tau_fit(stack, irf(), RES, np.array([0.5e-9, 3e-9]),
+                                                0.05e-9, 10e-9, 2, 50, False, 0,
+                                                fit_idx=np.arange(-20, 100))

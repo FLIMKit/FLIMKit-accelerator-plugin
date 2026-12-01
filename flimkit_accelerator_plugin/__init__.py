@@ -6,7 +6,7 @@ import numpy as np
 
 from flimkit.FLIM.fit_tools import TAU_FIT_UNIT_S, calibrated_from_terms
 from flimkit.GPU import PluginBackend
-from flimkit.GPU._base import subset_solvers
+from flimkit.GPU._base import fit_window, subset_solvers
 from flimkit.plugins import fit_backend
 
 __version__ = '0.4.0'
@@ -134,12 +134,9 @@ class CKernels(PluginBackend):
                                taus_fixed_ns=taus_fixed * 1e9, free_tau=False)
         if valid_idx.size == 0:
             return maps
-        if fit_idx is None:
-            idx = np.arange(n_bins, dtype=np.int64)
-        else:
-            idx = np.ascontiguousarray(fit_idx, dtype=np.int64)
-            if idx.size == 0:
-                return maps
+        # the kernels index the row with these, so they must be in range
+        win = fit_window(fit_idx, n_bins)
+        idx = np.arange(n_bins, dtype=np.int64) if win is None else np.ascontiguousarray(win, dtype=np.int64)
         if estimator == 'poisson':
             decay = np.ascontiguousarray(flat[valid_idx][:, idx], dtype=np.float32)
             A_used = np.ascontiguousarray(A[idx], dtype=np.float64)
@@ -255,7 +252,8 @@ class CKernels(PluginBackend):
             bg = np.ascontiguousarray(
                 self._estimate_bg_batch(data.astype(np.float32),
                                         np.ones(data.shape[0], dtype=bool)), dtype=np.float64)
-        idx = np.arange(n_bins) if fit_idx is None else np.asarray(fit_idx)
+        win = fit_window(fit_idx, n_bins)
+        idx = np.arange(n_bins) if win is None else win
         idx = np.ascontiguousarray(idx, dtype=np.int64)
         irf = np.ascontiguousarray(irf_array, dtype=np.float64)
         dt = tcspc_res / TAU_FIT_UNIT_S
