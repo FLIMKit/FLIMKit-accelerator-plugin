@@ -6,11 +6,12 @@ import numpy as np
 
 from flimkit.FLIM.fit_tools import TAU_FIT_UNIT_S, calibrated_from_terms
 from flimkit.GPU import PluginBackend
+from flimkit.GPU._base import subset_solvers
 from flimkit.plugins import fit_backend
 
-__version__ = '0.3.1'
+__version__ = '0.4.0'
 FLIMKIT_PLUGIN_API = 1
-ABI_VERSION = 6
+ABI_VERSION = 7
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 def library_name():
@@ -66,8 +67,12 @@ def load_library(path=None):
     i32p = np.ctypeslib.ndpointer(np.int32, flags='C_CONTIGUOUS')
     i64 = ctypes.c_int64
     f = ctypes.c_double
-    lib.flimkit_c_fixed_tau.argtypes = [f32, f32, i64, i64, f64, f64, i64, f64, f64, f64, u8]
-    lib.flimkit_c_fixed_tau.restype = None
+    vp = ctypes.c_void_p
+    lib.flimkit_c_row_sums.argtypes = [vp, i64, i64, i64, f64]
+    lib.flimkit_c_row_sums.restype = ctypes.c_int
+    lib.flimkit_c_fixed_tau_nnls.argtypes = [vp, i64, i64, i64p, i64, i64p, i64, f64, i64,
+                                             f64, i64, f64, i64, f64, f, f64, f64, f64, f64, u8]
+    lib.flimkit_c_fixed_tau_nnls.restype = ctypes.c_int
     lib.flimkit_c_fixed_tau_poisson.argtypes = [f32, i64, i64, f64, i64, i64, f,
                                                 f64, f64, f64, f64, u8]
     lib.flimkit_c_fixed_tau_poisson.restype = ctypes.c_int
@@ -79,52 +84,16 @@ def load_library(path=None):
 MAX_EXP = 3
 
 
-def _fixed_tau_python(decay, bg, A, fit_idx=None):
-    decay = np.ascontiguousarray(decay, dtype=np.float32)
-    bg = np.ascontiguousarray(bg, dtype=np.float32)
-    A = np.ascontiguousarray(A, dtype=np.float64)
-    if fit_idx is None:
-        idx = np.arange(A.shape[0], dtype=np.int64)
-    else:
-        idx = np.asarray(fit_idx, dtype=np.int64)
-    A_fit = np.ascontiguousarray(A[idx], dtype=np.float64)
-    n_pix = decay.shape[0]
-    n_bins = A_fit.shape[0]
-    n_exp = A_fit.shape[1]
-    a_pinv = np.ascontiguousarray(np.linalg.pinv(A_fit), dtype=np.float64)
-    amps = np.empty((n_pix, n_exp), dtype=np.float64)
-    numerator = np.empty(n_pix, dtype=np.float64)
-    expected = np.empty(n_pix, dtype=np.float64)
-    valid = np.empty(n_pix, dtype=np.uint8)
-    for p in range(n_pix):
-        d = decay[p]
-        b = float(bg[p])
-        amp = np.empty(n_exp, dtype=np.float64)
-        for e in range(n_exp):
-            row = a_pinv[e]
-            s = 0.0
-            for k in range(n_bins):
-                c = float(d[k]) - b
-                s += float(row[k]) * (c if c > 0.0 else 0.0)
-            amp[e] = s if s > 0.0 else 0.0
-        num = 0.0
-        exp_sum = 0.0
-        ok = 1
-        for k in range(n_bins):
-            m = b
-            for e in range(n_exp):
-                m += float(amp[e]) * float(A_fit[k, e])
-            dk = float(d[k])
-            if (not np.isfinite(dk)) or dk < 0.0 or (not np.isfinite(m)) or m < 0.0:
-                ok = 0
-            r = dk - m
-            num += r * r / (m if m > 1.0 else 1.0)
-            exp_sum += m if m < 1.0 else 1.0
-        amps[p] = amp
-        numerator[p] = num
-        expected[p] = exp_sum
-        valid[p] = ok
-    return amps, numerator, expected, valid
+DTYPES = {np.dtype('float32'): 0, np.dtype('float64'): 1,
+          np.dtype('uint16'): 2, np.dtype('uint32'): 3}
+
+def flat_image(stack):
+    ny, nx, n_bins = stack.shape
+    flat = stack.reshape(ny * nx, n_bins)
+    if flat.dtype not in DTYPES or flat.flags['C_CONTIGUOUS'] == False:
+        # the one copy, only for a dtype or layout the kernels can't read in place
+        flat = np.ascontiguousarray(flat, dtype=np.float64)
+    return flat
 
 
 class CKernels(PluginBackend):
@@ -154,39 +123,68 @@ class CKernels(PluginBackend):
             return None
         ny, nx, n_bins = stack.shape
         n_exp = A.shape[1]
-        raw = stack.reshape(ny * nx, n_bins)
-        valid_idx = np.flatnonzero(raw.sum(axis=1) >= min_photons)
-        maps = self._init_maps(ny, nx, n_exp, intensity=stack.sum(axis=2),
+        flat = flat_image(stack)
+        sums = np.empty(flat.shape[0])
+        if self._lib.flimkit_c_row_sums(flat.ctypes.data, DTYPES[flat.dtype],
+                                        flat.shape[0], n_bins, sums) != 0:
+            return None
+        intensity = sums.reshape(ny, nx).astype(np.zeros(1, stack.dtype).sum().dtype)
+        valid_idx = np.flatnonzero(sums >= min_photons)
+        maps = self._init_maps(ny, nx, n_exp, intensity=intensity,
                                taus_fixed_ns=taus_fixed * 1e9, free_tau=False)
         if valid_idx.size == 0:
             return maps
-        decay = np.ascontiguousarray(raw[valid_idx], dtype=np.float32)
-        if fit_idx is not None:
-            idx = np.asarray(fit_idx, dtype=np.int64)
+        if fit_idx is None:
+            idx = np.arange(n_bins, dtype=np.int64)
+        else:
+            idx = np.ascontiguousarray(fit_idx, dtype=np.int64)
             if idx.size == 0:
                 return maps
-            decay = np.ascontiguousarray(decay[:, idx], dtype=np.float32)
-            A_used = np.ascontiguousarray(A[idx], dtype=np.float64)
-        else:
-            A_used = np.ascontiguousarray(A, dtype=np.float64)
         if estimator == 'poisson':
+            decay = np.ascontiguousarray(flat[valid_idx][:, idx], dtype=np.float32)
+            A_used = np.ascontiguousarray(A[idx], dtype=np.float64)
             return self._fixed_tau_poisson(maps, valid_idx, decay, A_used, taus_fixed,
                                            ny, nx, progress_callback, kwargs)
-        bg = np.ascontiguousarray(
-            self._estimate_bg_batch(decay, np.ones(decay.shape[0], dtype=bool)),
-            dtype=np.float32)
-        a = np.ascontiguousarray(A_used, dtype=np.float64)
-        a_pinv = np.ascontiguousarray(np.linalg.pinv(a), dtype=np.float64)
-        n = decay.shape[0]
-        amps = np.empty((n, n_exp))
+        n_sync = float(n_sync_px) if (correct_pileup == True and n_sync_px > 0) else 0.0
+        return self._fixed_tau_nnls(maps, flat, valid_idx, idx, A, taus_fixed,
+                                    tvb_profile if fit_tvb == True else None, n_sync,
+                                    ny, nx, progress_callback)
+
+    def _fixed_tau_nnls(self, maps, flat, valid_idx, idx, A, taus_fixed, tvb_profile,
+                        n_sync, ny, nx, progress_callback):
+        n_bins = flat.shape[1]
+        n_exp = A.shape[1]
+        a = np.ascontiguousarray(A[idx], dtype=np.float64)
+        cols = [a]
+        has_tvb = 0
+        tvb = np.zeros(1)
+        if tvb_profile is not None:
+            has_tvb = 1
+            tvb = np.ascontiguousarray(np.asarray(tvb_profile, dtype=np.float64)[idx])
+            cols = cols + [tvb[:, None], np.ones((idx.size, 1))]
+        solvers, gram = subset_solvers(np.hstack(cols))
+        n_cols = n_exp + 2 * has_tvb
+        pix = np.ascontiguousarray(valid_idx, dtype=np.int64)
+        n = pix.size
+        coeffs = np.empty((n, n_cols))
+        bg = np.empty(n)
         numerator = np.empty(n)
         expected = np.empty(n)
         valid = np.empty(n, dtype=np.uint8)
-        self._lib.flimkit_c_fixed_tau(decay, bg, n, decay.shape[1], a_pinv, a, n_exp,
-                                      amps, numerator, expected, valid)
-        self._scatter_fixed_tau(maps, valid_idx=valid_idx, amps=amps, bg=bg,
-                                decay_valid=decay, A=A_used, taus_ns=taus_fixed * 1e9,
+        rc = self._lib.flimkit_c_fixed_tau_nnls(
+            flat.ctypes.data, DTYPES[flat.dtype], n_bins, pix, n, idx, idx.size, a, n_exp,
+            tvb, has_tvb, np.ascontiguousarray(solvers), solvers.shape[0] // n_cols,
+            np.ascontiguousarray(gram), n_sync, coeffs, bg, numerator, expected, valid)
+        if rc == -3:
+            raise ValueError('coates_pileup_correction needs the excitation-pulse count N_sync; '
+                             'N_sync must exceed the photon count.')
+        if rc != 0:
+            return None
+        self._scatter_fixed_tau(maps, valid_idx=valid_idx, amps=coeffs[:, :n_exp], bg=bg,
+                                decay_valid=None, A=a, taus_ns=taus_fixed * 1e9,
                                 ny=ny, nx=nx,
+                                tvb=coeffs[:, n_exp] if has_tvb == 1 else None,
+                                tvb_profile=tvb if has_tvb == 1 else None,
                                 chi2_parts=(numerator, expected, valid.astype(bool)))
         if progress_callback is not None:
             progress_callback(valid_idx.size, valid_idx.size)

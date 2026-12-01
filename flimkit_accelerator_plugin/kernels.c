@@ -1,6 +1,8 @@
 /* FLIMKit add-on fit kernels in C, loaded through ctypes.
  *
- * flimkit_c_fixed_tau: fixed-lifetime projection, one pixel per iteration.
+ * flimkit_c_fixed_tau_nnls: exact fixed-lifetime NNLS over every column subset,
+ *                      from raw counts in the image's own dtype (nnls_core.h).
+ * flimkit_c_row_sums:  per-pixel photon sums, one pass.
  * flimkit_c_fixed_tau_poisson: the same fixed lifetimes, amplitudes and a constant
  *                      offset by Poisson maximum likelihood (EM over the non-zero
  *                      bins), one pixel per iteration.
@@ -36,7 +38,9 @@
 #define MAX_P (2 * MAX_EXP)
 #define CHUNK 256
 
-EXPORT int flimkit_c_abi_version(void) { return 6; }
+#include "nnls_core.h"
+
+EXPORT int flimkit_c_abi_version(void) { return 7; }
 
 static int cpu_count(void)
 {
@@ -189,80 +193,139 @@ static int parallel_for(chunk_fn fn, local_new_fn local_new, void *work, int64_t
 }
 
 typedef struct {
-    const float *decay;
-    const float *bg;
+    const void *stack;
+    int64_t dtype;
     int64_t n_bins;
-    const double *a_pinv;
-    const double *a;
-    int64_t n_exp;
-    double *amps;
-    double *numerator;
-    double *expected;
-    uint8_t *valid;
-} fixed_t;
+    double *sums;
+} sums_t;
 
-static void fixed_chunk(void *work, void *local, int64_t lo, int64_t hi)
+static void sums_chunk(void *work, void *local, int64_t lo, int64_t hi)
 {
-    const fixed_t *g = (const fixed_t *)work;
-    int64_t n_bins = g->n_bins, n_exp = g->n_exp;
-    (void)local;
-    for (int64_t p = lo; p < hi; p++) {
-        const float *d = g->decay + p * n_bins;
-        double *amp = g->amps + p * n_exp;
-        double b = g->bg[p];
-        for (int64_t e = 0; e < n_exp; e++) {
-            const double *row = g->a_pinv + e * n_bins;
-            double s = 0.0;
-            for (int64_t k = 0; k < n_bins; k++) {
-                double c = d[k] - b;
-                s += row[k] * (c > 0.0 ? c : 0.0);
-            }
-            amp[e] = s > 0.0 ? s : 0.0;
-        }
-        double num = 0.0, exp_sum = 0.0;
-        uint8_t ok = 1;
-        for (int64_t k = 0; k < n_bins; k++) {
-            double m = b;
-            for (int64_t e = 0; e < n_exp; e++)
-                m += amp[e] * g->a[k * n_exp + e];
-            double dk = d[k];
-            if (!isfinite(dk) || dk < 0.0 || !isfinite(m) || m < 0.0)
-                ok = 0;
-            double r = dk - m;
-            num += r * r / (m > 1.0 ? m : 1.0);
-            exp_sum += m < 1.0 ? m : 1.0;
-        }
-        g->numerator[p] = num;
-        g->expected[p] = exp_sum;
-        g->valid[p] = ok;
+    const sums_t *g = (const sums_t *)work;
+    double *row = (double *)local;
+    for (int64_t r = lo; r < hi; r++) {
+        load_row(g->stack, g->dtype, r, g->n_bins, row);
+        double s = 0.0;
+        for (int64_t k = 0; k < g->n_bins; k++)
+            s += row[k];
+        g->sums[r] = s;
     }
 }
 
-/* decay      n_pix x n_bins, float32, C order (raw counts)
- * bg         n_pix, float32
- * a_pinv     n_exp x n_bins, float64 (pinv of A)
- * a          n_bins x n_exp, float64 (convolved basis)
- * amps       n_pix x n_exp, float64, written
- * numerator, expected  n_pix, float64, written
- * valid      n_pix, uint8, written
- */
-EXPORT void flimkit_c_fixed_tau(
-    const float *decay, const float *bg, int64_t n_pix, int64_t n_bins,
-    const double *a_pinv, const double *a, int64_t n_exp,
-    double *amps, double *numerator, double *expected, uint8_t *valid)
+static void *sums_local(void *work)
 {
-    fixed_t g;
-    g.decay = decay;
-    g.bg = bg;
+    return malloc((size_t)((const sums_t *)work)->n_bins * sizeof(double));
+}
+
+/* per-pixel photon sums in one pass over the image, in its own dtype */
+EXPORT int flimkit_c_row_sums(const void *stack, int64_t dtype, int64_t n_rows,
+                              int64_t n_bins, double *sums)
+{
+    if (dtype_ok(dtype) == 0 || n_bins < 1)
+        return -1;
+    sums_t g;
+    g.stack = stack;
+    g.dtype = dtype;
     g.n_bins = n_bins;
-    g.a_pinv = a_pinv;
+    g.sums = sums;
+    return parallel_for(sums_chunk, sums_local, &g, n_rows);
+}
+
+typedef struct {
+    const void *stack;
+    int64_t dtype;
+    int64_t n_bins;
+    const int64_t *pix;
+    const int64_t *idx;
+    int64_t n_idx;
+    const double *a;
+    int64_t n_exp;
+    const double *tvb;
+    int64_t has_tvb;
+    const double *solvers;
+    int64_t n_sub;
+    const double *gram;
+    double n_sync;
+    double *coeffs;
+    double *bg;
+    double *numerator;
+    double *expected;
+    uint8_t *valid;
+    volatile int pileup_failed;
+} nnls_t;
+
+static void *nnls_local(void *work)
+{
+    return malloc((size_t)(3 * ((const nnls_t *)work)->n_bins) * sizeof(double));
+}
+
+static void nnls_chunk(void *work, void *local, int64_t lo, int64_t hi)
+{
+    nnls_t *g = (nnls_t *)work;
+    int64_t n_bins = g->n_bins, n_cols = g->n_exp + 2 * g->has_tvb;
+    double *row = (double *)local, *scratch = row + n_bins, *y = scratch + n_bins;
+    for (int64_t p = lo; p < hi; p++) {
+        load_row(g->stack, g->dtype, g->pix[p], n_bins, row);
+        if (fit_pixel(row, n_bins, g->idx, g->n_idx, g->a, g->n_exp, g->tvb, g->has_tvb,
+                      g->solvers, g->n_sub, g->gram, g->n_sync, scratch, y,
+                      g->coeffs + p * n_cols, g->bg + p, g->numerator + p,
+                      g->expected + p, g->valid + p) != 0)
+            g->pileup_failed = 1;
+    }
+}
+
+/* Exact fixed-lifetime NNLS (FLIMKit's pick_nnls over every column subset),
+ * from raw counts: background, Coates pile-up, fit window and chi-square terms
+ * all here, reading the image in place.
+ * stack     n_rows x n_bins, C order, dtype DT_F32/F64/U16/U32, never copied
+ * pix       n_pix int64, the rows to fit
+ * idx       n_idx int64, fit window
+ * a         n_idx x n_exp float64, windowed basis
+ * tvb       n_idx float64, windowed TVB profile, read when has_tvb == 1
+ * solvers, gram  FLIMKit subset_solvers([a | tvb | 1]); n_sub = 2^n_cols - 1
+ * n_sync    pulses per pixel for Coates, 0 = off
+ * coeffs    n_pix x n_cols, [amps, tvb, constant] with TVB; bg n_pix (estimate, or the constant)
+ * returns 0, -1 bad arguments, -2 thread failure, -3 n_sync <= a pixel's photons */
+EXPORT int flimkit_c_fixed_tau_nnls(
+    const void *stack, int64_t dtype, int64_t n_bins,
+    const int64_t *pix, int64_t n_pix,
+    const int64_t *idx, int64_t n_idx,
+    const double *a, int64_t n_exp,
+    const double *tvb, int64_t has_tvb,
+    const double *solvers, int64_t n_sub, const double *gram,
+    double n_sync,
+    double *coeffs, double *bg,
+    double *numerator, double *expected, uint8_t *valid)
+{
+    int64_t n_cols = n_exp + 2 * (has_tvb == 1 ? 1 : 0);
+    if (dtype_ok(dtype) == 0 || n_exp < 1 || n_cols > MAX_COLS || n_sub != (1 << n_cols) - 1
+            || n_idx < 1 || n_idx > n_bins)
+        return -1;
+    nnls_t g;
+    g.stack = stack;
+    g.dtype = dtype;
+    g.n_bins = n_bins;
+    g.pix = pix;
+    g.idx = idx;
+    g.n_idx = n_idx;
     g.a = a;
     g.n_exp = n_exp;
-    g.amps = amps;
+    g.tvb = tvb;
+    g.has_tvb = has_tvb == 1 ? 1 : 0;
+    g.solvers = solvers;
+    g.n_sub = n_sub;
+    g.gram = gram;
+    g.n_sync = n_sync;
+    g.coeffs = coeffs;
+    g.bg = bg;
     g.numerator = numerator;
     g.expected = expected;
     g.valid = valid;
-    parallel_for(fixed_chunk, NULL, &g, n_pix);
+    g.pileup_failed = 0;
+    int rc = parallel_for(nnls_chunk, nnls_local, &g, n_pix);
+    if (rc != 0)
+        return rc;
+    return g.pileup_failed == 1 ? -3 : 0;
 }
 
 typedef struct {
