@@ -1,6 +1,7 @@
 import ctypes
 import os
 import sys
+import time
 
 import numpy as np
 
@@ -8,11 +9,36 @@ from flimkit.FLIM.fit_tools import TAU_FIT_UNIT_S, calibrated_from_terms
 from flimkit.GPU import PluginBackend
 from flimkit.GPU._base import fit_window, subset_solvers
 from flimkit.plugins import fit_backend
+try:
+    from flimkit.plugins import get_setting, register_setting
+except ImportError:
+    # FLIMKit 0.15.1 and older have no plugin settings: Auto, or FLIMKIT_ACCEL_DEVICE
+    get_setting = None
+    register_setting = None
 
 __version__ = '0.4.0'
 FLIMKIT_PLUGIN_API = 1
 ABI_VERSION = 7
 HERE = os.path.dirname(os.path.abspath(__file__))
+DEVICE_SETTING = 'accelerator.device'
+DEVICE_LABEL = 'Accelerator add-on fits on'
+DEVICES = [('auto', 'Auto: time both, use the faster'),
+           ('cpu', 'CPU (C kernels)'),
+           ('gpu', 'GPU (CUDA kernels)')]
+AUTO_SAMPLE = {'nnls': 131072, 'poisson': 65536, 'free-tau': 4096}
+
+def device():
+    env = os.environ.get('FLIMKIT_ACCEL_DEVICE', '').strip().lower()
+    if env in ('auto', 'cpu', 'gpu'):
+        return env
+    if get_setting is not None:
+        try:
+            value = get_setting(DEVICE_SETTING)
+        except Exception:
+            value = None
+        if value is not None:
+            return value
+    return 'auto'
 
 def library_name():
     if sys.platform == 'win32':
@@ -107,6 +133,42 @@ class CKernels(PluginBackend):
     def __init__(self, lib, cuda=None):
         self._lib = lib
         self._cuda = cuda
+        self._faster = {}
+
+    def _run(self, name, key, n, c_fn, cu_fn, call):
+        # call(fn, a0, a1) runs one kernel on pixels a0..a1 and returns its code
+        use = 'C'
+        if self._cuda is not None:
+            choice = device()
+            if choice == 'gpu':
+                use = 'CUDA'
+            elif choice == 'auto':
+                use = self._timed(name, key, n, c_fn, cu_fn, call)
+        if use == 'CUDA':
+            rc = call(cu_fn, 0, n)
+            if rc == 0:
+                return rc
+            print('  [per-pixel] add-on CUDA ' + name + ' fit failed (' + str(rc)
+                  + '), using the C kernel')
+        return call(c_fn, 0, n)
+
+    def _timed(self, name, key, n, c_fn, cu_fn, call):
+        # Auto: time both kernels once per fit shape on a sample of the pixels
+        if key in self._faster:
+            return self._faster[key]
+        m = min(n, AUTO_SAMPLE[name])
+        call(cu_fn, 0, min(m, 256))
+        t0 = time.perf_counter()
+        rc = call(cu_fn, 0, m)
+        t1 = time.perf_counter()
+        call(c_fn, 0, m)
+        t2 = time.perf_counter()
+        use = 'CUDA' if rc == 0 and t1 - t0 < t2 - t1 else 'C'
+        self._faster[key] = use
+        print('  [per-pixel] add-on Auto: ' + name + ' fits on ' + use + ' (C '
+              + str(round((t2 - t1) * 1000)) + ' ms, CUDA ' + str(round((t1 - t0) * 1000))
+              + ' ms on ' + str(m) + ' pixels)')
+        return use
 
     def __repr__(self):
         where = 'cuda+cpu' if self._cuda is not None else 'cpu'
@@ -168,13 +230,19 @@ class CKernels(PluginBackend):
         numerator = np.empty(n)
         expected = np.empty(n)
         valid = np.empty(n, dtype=np.uint8)
-        args = [flat.ctypes.data, DTYPES[flat.dtype], n_bins, pix, n, idx, idx.size, a, n_exp,
-                tvb, has_tvb, np.ascontiguousarray(solvers), solvers.shape[0] // n_cols,
-                np.ascontiguousarray(gram), n_sync, coeffs, bg, numerator, expected, valid]
-        # C, not CUDA: with the background median the C kernel was faster on a
-        # 48-core machine with an RTX A5000 (pigskin 1M pixels: 0.32 s, CUDA 0.76 s)
-        # shortcut: one machine measured; revisit when misha's timings are in
-        rc = self._lib.flimkit_c_fixed_tau_nnls(*args)
+        head = [flat.ctypes.data, DTYPES[flat.dtype], n_bins]
+        mid = [idx, idx.size, a, n_exp, tvb, has_tvb, np.ascontiguousarray(solvers),
+               solvers.shape[0] // n_cols, np.ascontiguousarray(gram), n_sync]
+        cu_fn = None if self._cuda is None else self._cuda.flimkit_cu_fixed_tau_nnls
+
+        def call(fn, a0, a1):
+            args = (head + [pix[a0:a1], a1 - a0] + mid
+                    + [coeffs[a0:a1], bg[a0:a1], numerator[a0:a1], expected[a0:a1], valid[a0:a1]])
+            if fn is cu_fn:
+                args.append(int(self.block_bytes()))
+            return fn(*args)
+        key = ('nnls', n_cols, n_bins, idx.size, n_sync > 0, flat.dtype.str)
+        rc = self._run('nnls', key, n, self._lib.flimkit_c_fixed_tau_nnls, cu_fn, call)
         if rc == -3:
             raise ValueError('coates_pileup_correction needs the excitation-pulse count N_sync; '
                              'N_sync must exceed the photon count.')
@@ -203,18 +271,13 @@ class CKernels(PluginBackend):
         numerator = np.empty(n)
         expected = np.empty(n)
         valid = np.empty(n, dtype=np.uint8)
-        rc = -1
-        if self._cuda is not None:
-            rc = self._cuda.flimkit_cu_fixed_tau_poisson(
-                decay, n, n_bins, a, n_exp, iters, tol,
-                amps, offset, numerator, expected, valid)
-            if rc != 0:
-                print('  [per-pixel] add-on CUDA Poisson fit failed (' + str(rc)
-                      + '), using the C kernel')
-        if rc != 0:
-            rc = self._lib.flimkit_c_fixed_tau_poisson(
-                decay, n, n_bins, a, n_exp, iters, tol,
-                amps, offset, numerator, expected, valid)
+        cu_fn = None if self._cuda is None else self._cuda.flimkit_cu_fixed_tau_poisson
+
+        def call(fn, a0, a1):
+            return fn(decay[a0:a1], a1 - a0, n_bins, a, n_exp, iters, tol, amps[a0:a1],
+                      offset[a0:a1], numerator[a0:a1], expected[a0:a1], valid[a0:a1])
+        rc = self._run('poisson', ('poisson', n_exp, n_bins), n,
+                       self._lib.flimkit_c_fixed_tau_poisson, cu_fn, call)
         if rc != 0:
             return None
         self._scatter_fixed_tau(maps, valid_idx=valid_idx, amps=amps, bg=offset,
@@ -282,18 +345,15 @@ class CKernels(PluginBackend):
         numerator = np.empty(n)
         expected = np.empty(n)
         valid = np.empty(n, dtype=np.uint8)
-        call = self._lib.flimkit_c_free_tau
-        rc = -1
-        if self._cuda is not None:
-            rc = self._cuda.flimkit_cu_free_tau(
-                data, raw, bg, n, n_grid, n_exp, irf, idx, idx.size, dt, period_bins, p0, lo, hi,
-                max_iter, tol, out_p, out_cost, out_iter, numerator, expected, valid)
-            if rc != 0:
-                print('  [per-pixel] add-on CUDA free-tau failed (' + str(rc)
-                      + '), using the C kernel')
-        if rc != 0:
-            rc = call(data, raw, bg, n, n_grid, n_exp, irf, idx, idx.size, dt, period_bins, p0, lo, hi,
-                      max_iter, tol, out_p, out_cost, out_iter, numerator, expected, valid)
+        cu_fn = None if self._cuda is None else self._cuda.flimkit_cu_free_tau
+
+        def call(fn, a0, a1):
+            return fn(data[a0:a1], raw[a0:a1], bg[a0:a1], a1 - a0, n_grid, n_exp, irf, idx,
+                      idx.size, dt, period_bins, p0, lo, hi, max_iter, tol, out_p[a0:a1],
+                      out_cost[a0:a1], out_iter[a0:a1], numerator[a0:a1], expected[a0:a1],
+                      valid[a0:a1])
+        rc = self._run('free-tau', ('free-tau', n_exp, n_grid, idx.size, period_bins > 0), n,
+                       self._lib.flimkit_c_free_tau, cu_fn, call)
         if rc != 0:
             return None
         taus = out_p[:, :n_exp]
@@ -311,6 +371,9 @@ class CKernels(PluginBackend):
         if progress_callback is not None:
             progress_callback(valid_idx.size, valid_idx.size)
         return maps
+
+if register_setting is not None:
+    register_setting(DEVICE_SETTING, DEVICE_LABEL, DEVICES, default='auto')
 
 @fit_backend('accelerator',
              'FLIMKit accelerator ' + __version__ + ': C fixed-tau and free-tau (ctypes)',

@@ -76,6 +76,18 @@ The add-on's version is `__version__` in `__init__.py`, and it shows in the Prog
 
 `FLIMKIT_C_THREADS` caps the CPU pool. Threads take 256-pixel chunks from a shared counter rather than one block each, because slow pixels cluster in real images.
 
+## Choosing CPU or GPU
+
+With FLIMKit after 0.15.1 the add-on adds **Accelerator add-on fits on** under Plugin settings in `File > Preferences... > Plugins`:
+
+| Choice | What it does |
+|---|---|
+| Auto (the default) | On the first fit of each kind and shape in a session, fits a sample of the pixels (up to 131,072 for `nnls`, 65,536 for Poisson, 4,096 for free lifetime) on both kernels and uses the faster for the rest of the session. The choice and both times are printed in the log. |
+| CPU (C kernels) | Never uses the GPU. |
+| GPU (CUDA kernels) | Uses CUDA wherever there is a CUDA kernel, falling back to C if it fails. |
+
+Without a CUDA build all three fit on C. `FLIMKIT_ACCEL_DEVICE=auto|cpu|gpu` overrides the setting, for scripts and for FLIMKit 0.15.1 and older, which have no plugin settings and otherwise get Auto. On the Threadripper and A5000 below, Auto picked C for `nnls` and Poisson on the pigskin image. Forcing the GPU there made the three-component Poisson fit take 38.6 s instead of 21.1 s. On a machine with fewer cores the GPU wins more often: with the C kernel held to 8 threads, the two-component `nnls` fit took 0.81 s on C and 0.64 s on CUDA.
+
 ## The CUDA kernel, and when it is worth building
 
 `kernels.cu` is the free-lifetime kernel for an NVIDIA card, one thread per pixel in double precision, with the launch bounded to a few Levenberg-Marquardt steps at a time so no launch outlasts the Windows display watchdog. Finished pixels drop out between launches, and a CUDA failure at any point returns a non-zero code, which falls back to the C kernel.
