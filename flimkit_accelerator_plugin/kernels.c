@@ -78,6 +78,7 @@ typedef struct {
     void *work;
     int64_t n;
     int64_t next;
+    int64_t chunk;
 #if defined(_WIN32)
     CRITICAL_SECTION lock;
 #else
@@ -92,12 +93,12 @@ static int64_t pool_take(pool_t *p)
 #if defined(_WIN32)
     EnterCriticalSection(&p->lock);
     lo = p->next;
-    p->next += CHUNK;
+    p->next += p->chunk;
     LeaveCriticalSection(&p->lock);
 #else
     pthread_mutex_lock(&p->lock);
     lo = p->next;
-    p->next += CHUNK;
+    p->next += p->chunk;
     pthread_mutex_unlock(&p->lock);
 #endif
     return lo;
@@ -117,7 +118,7 @@ static void pool_run(pool_t *p)
         int64_t lo = pool_take(p);
         if (lo >= p->n)
             break;
-        int64_t hi = lo + CHUNK < p->n ? lo + CHUNK : p->n;
+        int64_t hi = lo + p->chunk < p->n ? lo + p->chunk : p->n;
         p->fn(p->work, local, lo, hi);
     }
     free(local);
@@ -137,11 +138,14 @@ static void *pool_entry(void *arg)
 }
 #endif
 
-static int parallel_for(chunk_fn fn, local_new_fn local_new, void *work, int64_t n)
+/* threads take chunk items at a time from a shared counter */
+static int parallel_for_chunked(chunk_fn fn, local_new_fn local_new, void *work, int64_t n,
+                                int64_t chunk)
 {
     if (n < 1)
         return 0;
     pool_t p;
+    p.chunk = chunk;
     p.fn = fn;
     p.local_new = local_new;
     p.work = work;
@@ -154,8 +158,8 @@ static int parallel_for(chunk_fn fn, local_new_fn local_new, void *work, int64_t
     pthread_mutex_init(&p.lock, NULL);
 #endif
     int n_threads = flimkit_c_threads();
-    if ((int64_t)n_threads * CHUNK > n)
-        n_threads = (int)((n + CHUNK - 1) / CHUNK);
+    if ((int64_t)n_threads * chunk > n)
+        n_threads = (int)((n + chunk - 1) / chunk);
     if (n_threads < 1)
         n_threads = 1;
 #if defined(_WIN32)
@@ -193,6 +197,11 @@ static int parallel_for(chunk_fn fn, local_new_fn local_new, void *work, int64_t
     pthread_mutex_destroy(&p.lock);
 #endif
     return p.failed == 1 ? -2 : 0;
+}
+
+static int parallel_for(chunk_fn fn, local_new_fn local_new, void *work, int64_t n)
+{
+    return parallel_for_chunked(fn, local_new, work, n, CHUNK);
 }
 
 typedef struct {
@@ -1088,5 +1097,7 @@ EXPORT int flimkit_c_dist_fit(
     g.numerator = numerator;
     g.expected = expected;
     g.valid = valid;
-    return parallel_for(distfit_chunk, distfit_local, &g, n_pix);
+    /* a pixel costs milliseconds, so one at a time: in chunks of 256 an image of
+     * a few hundred pixels would run on one or two threads */
+    return parallel_for_chunked(distfit_chunk, distfit_local, &g, n_pix, 1);
 }
