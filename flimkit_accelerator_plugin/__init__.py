@@ -18,7 +18,7 @@ except ImportError:
 
 __version__ = '0.7.0'
 FLIMKIT_PLUGIN_API = 1
-ABI_VERSION = 10
+ABI_VERSION = 11
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEVICE_SETTING = 'accelerator.device'
 DEVICE_LABEL = 'Accelerator add-on fits on'
@@ -189,6 +189,8 @@ def load_library(path=None):
     lib.flimkit_c_free_tau.argtypes = [f64, f64, f64, i64, i64, i64, f64, i64p, i64, f, f,
                                        f64, f64, f64, i64, f, f64, f64, i32p, f64, f64, u8]
     lib.flimkit_c_free_tau.restype = ctypes.c_int
+    lib.flimkit_c_free_tau_prep.argtypes = [vp, i64, i64, i64p, i64, i64, f, f64, f64, f64]
+    lib.flimkit_c_free_tau_prep.restype = ctypes.c_int
     lib.flimkit_c_dist_model.argtypes = [f64, f64, i64, i64, f64, i64, f, f, f, i64, f64]
     lib.flimkit_c_dist_model.restype = ctypes.c_int
     lib.flimkit_c_dist_fit.argtypes = [vp, i64, i64, i64p, i64, i64p, i64, f64, i64, f, f, i64,
@@ -617,24 +619,13 @@ class CKernels(PluginBackend):
                 (fit_tvb == True and tvb_profile is not None):
             return None
         ny, nx, n_bins = stack.shape
-        flat = stack.reshape(ny * nx, n_bins)
-        valid_idx = np.flatnonzero(flat.sum(axis=1) >= min_photons)
+        flat = flat_image(stack)
+        # as FLIMKit's numba path selects pixels: the sum in the stack's own dtype
+        valid_idx = np.flatnonzero(stack.reshape(ny * nx, n_bins).sum(axis=1) >= min_photons)
         maps = self._init_maps(ny, nx, n_exp, intensity=stack.sum(axis=2),
                                taus_fixed_ns=taus_init * 1e9, free_tau=True)
         if valid_idx.size == 0:
             return maps
-        raw = np.ascontiguousarray(flat[valid_idx], dtype=np.float64)
-        data = raw
-        if correct_pileup == True and n_sync_px > 0:
-            from flimkit.FLIM.fit_tools import coates_pileup_correction
-            data = np.ascontiguousarray(
-                [coates_pileup_correction(row, n_sync_px) for row in raw], dtype=np.float64)
-        if bg_per_pixel is not None:
-            bg = np.full(data.shape[0], float(bg_per_pixel))
-        else:
-            bg = np.ascontiguousarray(
-                self._estimate_bg_batch(data.astype(np.float32),
-                                        np.ones(data.shape[0], dtype=bool)), dtype=np.float64)
         win = fit_window(fit_idx, n_bins)
         idx = np.arange(n_bins) if win is None else win
         idx = np.ascontiguousarray(idx, dtype=np.int64)
@@ -646,14 +637,29 @@ class CKernels(PluginBackend):
             from flimkit.FLIM.models import period_grid_bins
             n_grid = period_grid_bins(rep_period_s, tcspc_res, n_bins)
             period_bins = float(rep_period_s) / float(tcspc_res)
-            pad = ((0, 0), (0, n_grid - n_bins))
-            data = np.ascontiguousarray(np.pad(data, pad))
-            raw = np.ascontiguousarray(np.pad(raw, pad))
             irf = np.ascontiguousarray(np.pad(irf, (0, n_grid - n_bins)))
-        amp_hi = float(raw.max()) * 10.0
+        # raw counts, the fitted decay (pile-up corrected) and its background, in C
+        # from the stack in place, zero-padded to the period grid
+        n = valid_idx.size
+        pix = np.ascontiguousarray(valid_idx, dtype=np.int64)
+        n_sync = float(n_sync_px) if (correct_pileup == True and n_sync_px > 0) else 0.0
+        raw = np.empty((n, n_grid))
+        data = np.empty((n, n_grid)) if n_sync > 0.0 else raw
+        bg = np.empty(n)
+        rc = self._lib.flimkit_c_free_tau_prep(flat.ctypes.data, DTYPES[flat.dtype], n_bins, pix, n,
+                                               n_grid, n_sync, data, raw, bg)
+        if rc == -3:
+            raise ValueError('coates_pileup_correction needs the excitation-pulse count N_sync; '
+                             'N_sync must exceed the photon count.')
+        if rc != 0:
+            return None
+        if bg_per_pixel is not None:
+            bg = np.full(n, float(bg_per_pixel))
+        # FLIMKit starts and bounds the amplitudes from the whole image's maximum
+        top = float(stack.max())
+        amp_hi = top * 10.0
         p0 = np.ascontiguousarray(
-            np.concatenate([taus_init / TAU_FIT_UNIT_S,
-                            np.full(n_exp, float(raw.max()) / n_exp)]), dtype=np.float64)
+            np.concatenate([taus_init / TAU_FIT_UNIT_S, np.full(n_exp, top / n_exp)]), dtype=np.float64)
         lo = np.ascontiguousarray(
             [float(tau_min_s) / TAU_FIT_UNIT_S] * n_exp + [0.0] * n_exp, dtype=np.float64)
         hi = np.ascontiguousarray(

@@ -64,3 +64,13 @@ def test_cards_older_than_the_toolkit_are_named_and_left_out(monkeypatch, capsys
 def test_no_card_the_toolkit_supports_means_no_cuda_build(monkeypatch, capsys):
     fakeSmi(monkeypatch, '6.1\n')
     assert build.cuda_arch_flags((7, 5)) is None
+
+def test_the_c_and_cuda_sources_carry_the_same_abi():
+    # the loader refuses a CUDA library whose ABI differs, so a bump in one source
+    # without the other turns CUDA off with no error
+    import re
+    pkg = Path(__file__).resolve().parents[1] / 'flimkit_accelerator_plugin'
+    c = re.search(r'flimkit_c_abi_version\(void\) \{ return (\d+); \}', (pkg / 'kernels.c').read_text())
+    cu = re.search(r'flimkit_cu_abi_version\(void\) \{ return (\d+); \}', (pkg / 'kernels.cu').read_text())
+    init = re.search(r'^ABI_VERSION = (\d+)', (pkg / '__init__.py').read_text(), re.M)
+    assert c.group(1) == cu.group(1) == init.group(1)

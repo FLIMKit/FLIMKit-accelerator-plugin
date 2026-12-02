@@ -43,7 +43,7 @@
 #include "grid_core.h"
 #include "dist_core.h"
 
-EXPORT int flimkit_c_abi_version(void) { return 10; }
+EXPORT int flimkit_c_abi_version(void) { return 11; }
 
 static int cpu_count(void)
 {
@@ -1104,4 +1104,58 @@ EXPORT int flimkit_c_dist_fit(
     /* a pixel costs milliseconds, so one at a time: in chunks of 256 an image of
      * a few hundred pixels would run on one or two threads */
     return parallel_for_chunked(distfit_chunk, distfit_local, &g, n_pix, 1);
+}
+
+typedef struct {
+    const void *stack;
+    int64_t dtype;
+    int64_t n_bins;
+    const int64_t *pix;
+    int64_t n_grid;
+    double n_sync;
+    double *data;
+    double *raw;
+    double *bg;
+    volatile int pileup_failed;
+} prep_t;
+
+static void *prep_local(void *work)
+{
+    const prep_t *g = (const prep_t *)work;
+    return malloc((size_t)g->n_bins * sizeof(double));
+}
+
+static void prep_chunk(void *work, void *local, int64_t lo, int64_t hi)
+{
+    prep_t *g = (prep_t *)work;
+    for (int64_t b = lo; b < hi; b++) {
+        double *raw = g->raw + b * g->n_grid, *data = g->data + b * g->n_grid;
+        load_row(g->stack, g->dtype, g->pix[b], g->n_bins, raw);
+        for (int64_t k = g->n_bins; k < g->n_grid; k++)
+            raw[k] = 0.0;
+        if (data != raw)
+            for (int64_t k = 0; k < g->n_grid; k++)
+                data[k] = raw[k];
+        if (g->n_sync > 0.0 && coates(data, g->n_bins, g->n_sync, 1) != 0)
+            g->pileup_failed = 1;
+        g->bg[b] = estimate_bg(data, g->n_bins, (double *)local, 1);
+    }
+}
+
+/* The per-pixel input of flimkit_c_free_tau from the image in place (fitters.py
+ * _free_tau_numba): raw counts and the decay that is fitted (Coates-corrected
+ * when n_sync > 0, the same array as raw otherwise), both zero-padded to
+ * n_grid, and the background of the fitted decay. returns 0, -1 bad
+ * arguments, -2 thread failure, -3 n_sync <= a pixel's photons */
+EXPORT int flimkit_c_free_tau_prep(const void *stack, int64_t dtype, int64_t n_bins,
+                                   const int64_t *pix, int64_t n_pix, int64_t n_grid,
+                                   double n_sync, double *data, double *raw, double *bg)
+{
+    if (dtype_ok(dtype) == 0 || n_bins < 1 || n_grid < n_bins || (n_sync > 0.0 && data == raw))
+        return -1;
+    prep_t g = {stack, dtype, n_bins, pix, n_grid, n_sync, data, raw, bg, 0};
+    int rc = parallel_for(prep_chunk, prep_local, &g, n_pix);
+    if (rc != 0)
+        return rc;
+    return g.pileup_failed == 1 ? -3 : 0;
 }
