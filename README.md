@@ -10,6 +10,8 @@ It also runs FLIMKit's one-component per-pixel fit, which FLIMKit does as a scan
 
 The one-component distribution scan (`batch_dist_scan_unimodal`) is the same scan over (centre, width) pairs, Gaussian or Lorentzian, without pile-up correction. FLIMKit builds that basis in float32, whose rounding is full rank in float64, so it is scanned directly rather than through the SVD: 32 pixels against each basis row at a time, with eight partial sums. On 65,134 pigskin pixels it took 3.1 s on the Mac against 46.4 s for FLIMKit's CPU and 3.0 s for MLX, and chose the CPU's centre and width on every pixel, as it did on all 108 runs of the low-count distribution set (27,648 pixels). FLIMKit keeps images over 1 GB on the CPU for this scan unless the backend says it splits the work into blocks, which this one does (`dist_scan_blocked`). The direct scan has no CUDA version yet.
 
+The distribution fit with two or three components (`batch_dist_fit`) is FLIMKit's per-pixel SciPy `least_squares`, one call per pixel, in C. Each pixel's background is estimated as FLIMKit estimates it, the model is FLIMKit's `dist_reconvolution_model` (200 quadrature lifetimes per component, each convolved with the IRF in a single pass by the recurrence for a circularly convolved exponential), and the fit is a bounded Levenberg-Marquardt on the same Poisson deviance, from the same start and within the same bounds. The model agrees with FLIMKit's to 10⁻¹⁰. As with any two local fits, the add-on and SciPy can stop at different points where the cost is flat, so they are compared by the deviance they reach: on synthetic images, two separate components reach SciPy's deviance to 3×10⁻⁸ and its mean lifetimes to 10⁻⁴, and with three components or an absent one the add-on is lower on most pixels and at most 0.06 above on the rest, a small fraction of the change of 1 that marks one standard error. On six images of the low-count distribution set (two Gaussian components, 16×16 pixels, 2000 bins, a 50 ns pulse period, 10<sup>4</sup> and 10<sup>5</sup> photons per pixel) the median centres matched SciPy's to 0.002 ns and the truth to within 0.06 ns, the deviance was at most 0.14 above SciPy's on 2 of 1,536 pixels, and a fit took 0.65–2.0 s on the Mac against 18–24 s for SciPy. At 128 bins two components took 0.55 ms a pixel against 28 ms, and three took 4.2 ms against 700 ms. It needs FLIMKit's `batch_dist_fit` hook and has no CUDA version yet.
+
 It also runs FLIMKit's Poisson fixed-lifetime fit, FLIMKit's default estimator: amplitudes and a constant offset by maximum likelihood, EM over the non-zero bins, one pixel per loop iteration. FLIMKit asks the backend first and uses its own numba fit when the backend declines, which it does for more than three components. On a tissue tile (201,913 pixels, 528 bins, three components) the C kernel took 0.70 s on the Mac against 1.37 s for FLIMKit's numba fit, and the maps agree to 10⁻¹¹ relative. `kernels.cu` has the same kernel for an NVIDIA card. On the Linux machine it builds without warnings and agrees with the C kernel to 10⁻¹⁵ of the photon count, but it is slower: 1.21 s against 0.30 s for 200,000 pixels at 13 photons each, and 0.99 s against 0.14 s for 100,000 pixels at 300 photons each (synthetic data, three components, 528 bins).
 
 The threads are pthreads, or `CreateThread` on Windows, and not OpenMP. PyTorch carries its own OpenMP runtime, and a second one in the same process aborts it: an OpenMP build of this kernel stopped with `OMP: Error #15` whichever order the two were loaded in, on macOS with Homebrew's libomp. That is an abort, not an exception, so nothing can catch it and FLIMKit closes with it. Dropping OpenMP costs about 8 per cent on this kernel, 33.8 ms against 31.3 ms for 262,144 pixels at 256 bins on the Mac, and the fitted amplitudes are bit-identical. One thread takes 162.1 ms on the same data.
@@ -20,8 +22,9 @@ Requires a FLIMKit with the `@fit_backend` hook.
 
 | File | What it does |
 |---|---|
-| `flimkit_accelerator_plugin/kernels.c` | The C kernels: exact `nnls` and Poisson fixed lifetime, the one-component lifetime and distribution scans, and free lifetime |
+| `flimkit_accelerator_plugin/kernels.c` | The C kernels: exact `nnls` and Poisson fixed lifetime, the one-component lifetime and distribution scans, the two- and three-component distribution fit, and free lifetime |
 | `flimkit_accelerator_plugin/nnls_core.h` | The per-pixel `nnls` code (background, pile-up, subset projection, χ²) shared by the C and CUDA kernels |
+| `flimkit_accelerator_plugin/dist_core.h` | The per-pixel distribution model and fit for two and three components |
 | `flimkit_accelerator_plugin/grid_core.h` | The per-pixel one-component scan, shared the same way |
 | `flimkit_accelerator_plugin/kernels.cu` | The CUDA build of the free-lifetime, Poisson, `nnls` and one-component lifetime scan kernels |
 | `flimkit_accelerator_plugin/__init__.py` | Finds the shared libraries next to itself, declares their argument types, and wraps them as a backend that fills FLIMKit's maps |
@@ -77,7 +80,9 @@ The kernels use no CUDA feature that sets a higher floor, so the limit is the to
 
 **Free lifetime**, up to three exponentials, including a fit window and pile-up correction of the data. It takes FLIMKit's incomplete-decay term, a laser pulse period that adds the decay left over from earlier pulses, and advertises that with `free_tau_rep_period`, so FLIMKit only sends a period to a build that models it. It declines a time-varying background, pile-up folded into the model, and more than three components. It is the same projected Levenberg-Marquardt as FLIMKit's numba kernel, step for step: on 16,384 pixels at 256 bins the lifetime, amplitude, fraction and χ² maps match to 10⁻¹⁴ relative, and kernel against kernel on the same inputs the parameters differ by 1.7×10⁻¹² with identical iteration counts.
 
-Distribution fits with two or more components and the summed DE fit are left to FLIMKit.
+**Distribution, two and three components** (`batch_dist_fit`), Gaussian or Lorentzian, with or without a fit window and a pulse period. FLIMKit's CPU path for these fits has no time-varying background.
+
+Fits of more than three distribution components and the summed DE fit are left to FLIMKit.
 
 | Fit | Where it runs | µs/px, 16,384 px at 256 bins, the Mac |
 |---|---|---|
@@ -89,7 +94,7 @@ More kernels are added the same way: write the C, add a method on `CKernels` wit
 
 To compare it against the built-in backends without uninstalling it, set `FLIMKIT_FIT_BACKEND` to `cuda`, `mlx`, `cpu` or `accelerator`.
 
-The add-on's version is `__version__` in `__init__.py`, and it shows in the Progress log when the backend is picked, so a user can say which build they have without unzipping anything. Separately, `__init__.py` checks the library's ABI version and refuses one built by an older copy of `build.py`, so rerun `python build.py --install` after pulling. The ABI is 9 as of the direct one-component scan, so a build from before it is refused and FLIMKit fits on its own.
+The add-on's version is `__version__` in `__init__.py`, and it shows in the Progress log when the backend is picked, so a user can say which build they have without unzipping anything. Separately, `__init__.py` checks the library's ABI version and refuses one built by an older copy of `build.py`, so rerun `python build.py --install` after pulling. The ABI is 10 as of the two- and three-component distribution fit, so a build from before it is refused and FLIMKit fits on its own.
 
 Threads take 256-pixel chunks from a shared counter rather than one block each, because slow pixels cluster in real images.
 
