@@ -816,9 +816,12 @@ typedef struct {
     double *expected;
     uint8_t *valid;
     volatile int pileup_failed;
+    int64_t tile;
 } grid_t;
 
+/* up to 32 pixels per tile, fewer for long decays so a thread's tile stays near 1 MB */
 #define TILE 32
+#define TILE_BYTES (1 << 20)
 
 /* per pixel of a tile: row, work, y (n_bins each), z (r), then dsq, b, cost, bd, g */
 static int64_t grid_slot(const grid_t *g)
@@ -829,7 +832,7 @@ static int64_t grid_slot(const grid_t *g)
 static void *grid_local(void *work)
 {
     const grid_t *g = (const grid_t *)work;
-    return malloc((size_t)(TILE * grid_slot(g)) * sizeof(double));
+    return malloc((size_t)(g->tile * grid_slot(g)) * sizeof(double));
 }
 
 /* A tile of pixels is prepared, then every grid row is scanned against the
@@ -840,16 +843,21 @@ static void grid_chunk(void *work, void *local, int64_t lo, int64_t hi)
     grid_t *g = (grid_t *)work;
     int64_t n_bins = g->n_bins, n_idx = g->n_idx, r = g->r, slot = grid_slot(g);
     double *buf = (double *)local;
-    for (int64_t t0 = lo; t0 < hi; t0 += TILE) {
-        int64_t m = hi - t0 < TILE ? hi - t0 : TILE;
+    for (int64_t t0 = lo; t0 < hi; t0 += g->tile) {
+        int64_t m = hi - t0 < g->tile ? hi - t0 : g->tile;
         for (int64_t i = 0; i < m; i++) {
             double *row = buf + i * slot, *wk = row + n_bins, *y = wk + n_bins, *z = y + n_bins;
             double *tail = z + r;
             load_row(g->stack, g->dtype, g->pix[t0 + i], n_bins, row);
             if (prep_pixel(row, n_bins, g->idx, n_idx, g->tvb, g->up, g->has_tvb, g->n_sync,
                            wk, y, 1, tail, tail + 1) != 0) {
+                /* refused: g < 0 keeps it out of the scan and the finish */
                 g->pileup_failed = 1;
                 tail[0] = 0.0;
+                tail[2] = INFINITY;
+                tail[3] = 0.0;
+                tail[4] = -1.0;
+                continue;
             }
             if (r > 0)
                 project_pixel(g->vt, r, n_idx, wk, z, 1);
@@ -880,7 +888,7 @@ static void grid_chunk(void *work, void *local, int64_t lo, int64_t hi)
                     bd = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
                 }
                 double cost = grid_cost(tail[0], bd, bbg);
-                if (cost < tail[2]) {
+                if (tail[4] >= 0.0 && cost < tail[2]) {
                     tail[2] = cost;
                     tail[3] = bd;
                     tail[4] = (double)gi;
@@ -890,6 +898,8 @@ static void grid_chunk(void *work, void *local, int64_t lo, int64_t hi)
         for (int64_t i = 0; i < m; i++) {
             double *row = buf + i * slot, *y = row + 2 * n_bins, *tail = y + n_bins + r;
             int64_t p = t0 + i;
+            if (tail[4] < 0.0)
+                continue;
             finish_pixel(row, g->idx, n_idx, y, 1, (int64_t)tail[4], tail[3], g->bb, g->basis,
                          g->tvb, g->up, g->has_tvb, tail[1], g->best + p, g->amp + p,
                          g->tvb_out + p, g->bg + p, g->numerator + p, g->expected + p,
@@ -940,6 +950,8 @@ EXPORT int flimkit_c_grid_scan_1exp(
     g.expected = expected;
     g.valid = valid;
     g.pileup_failed = 0;
+    g.tile = TILE_BYTES / (grid_slot(&g) * (int64_t)sizeof(double));
+    g.tile = g.tile < 1 ? 1 : (g.tile > TILE ? TILE : g.tile);
     int rc = parallel_for(grid_chunk, grid_local, &g, n_pix);
     if (rc != 0)
         return rc;

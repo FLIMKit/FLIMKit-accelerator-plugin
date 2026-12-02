@@ -218,3 +218,47 @@ def test_a_float32_basis_is_scanned_directly():
     noisy = B.astype(np.float32).astype(np.float64)
     assert plugin.reduced_basis(noisy) is None
     assert plugin.grid_tables(noisy)['vt'].shape[0] == 0
+
+def test_a_pixel_refused_for_pileup_writes_nothing():
+    # pixels past n_sync are refused; their outputs stay as given, not filled from
+    # another pixel's leftover buffer
+    stack = makeStack(n=400, seed=14)
+    refused = np.arange(400) % 3 == 0
+    stack[refused] *= 200.0
+    rc, out, _, _ = runScan(stack, n_sync=2.0 * float(stack[~refused].sum(axis=1).max()))
+    assert rc == -3
+    assert (out['amp'][refused] == 0).all()
+    assert (out['valid'][refused] == 0).all()
+
+def test_long_decays_tile_fewer_pixels_with_the_same_results():
+    # 8192 bins gives tiles of 5 pixels instead of 32
+    rng = np.random.default_rng(15)
+    B, _ = basisGrid(n_bins=8192, n_grid=100)
+    stack = np.ascontiguousarray(rng.poisson(3000.0 * B[rng.integers(10, 90, 40)] + 1.0).astype(np.float32))
+    whole = runScan(stack)[1]
+    for p in range(0, 40, 7):
+        alone = runScan(np.ascontiguousarray(stack[p:p + 1]))[1]
+        for key in whole:
+            assert whole[key][p] == alone[key][0], key
+
+def plateauBasis(tail0, seed=1):
+    # 50 strong directions, then a slowly falling tail across the rounding cutoff
+    rng = np.random.default_rng(seed)
+    s = np.concatenate([np.ones(50), tail0 * 0.97 ** np.arange(400)])
+    U, _ = np.linalg.qr(rng.standard_normal((1500, s.size)))
+    V, _ = np.linalg.qr(rng.standard_normal((2000, s.size)))
+    return (U * s) @ V.T
+
+def fullRank(B):
+    s = np.linalg.svd(B, compute_uv=False)
+    return int((s > s[0] * max(B.shape) * np.finfo(float).eps).sum())
+
+def test_the_sketch_keeps_components_at_the_cutoff():
+    B = plateauBasis(6e-13)
+    assert plugin.reduced_basis(B).shape[0] == fullRank(B)
+
+def test_a_rank_above_the_first_sketch_is_still_reduced():
+    B = plateauBasis(1e-12)
+    r = fullRank(B)
+    assert r > plugin.SKETCH
+    assert plugin.reduced_basis(B).shape[0] == r

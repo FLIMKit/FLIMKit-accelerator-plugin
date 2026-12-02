@@ -65,14 +65,30 @@ def test_other_dtypes_match_cpu(dtype):
     assertSame(*fitBoth(makeStack([2.0], [1.0], seed=3, dtype=dtype)))
 
 def test_zero_amplitude_pixels_follow_the_cpu():
-    # flat pixels: amplitude 0, written by the CPU without TVB, skipped with TVB
+    # flat pixels: amplitude 0, written by the CPU without TVB
     stack = makeStack([2.0], [1.0], seed=4)
     stack[:2] = 60.0
     cpu, addon = fitBoth(stack)
     assert np.isfinite(cpu['alpha_1'][0]).all() and (cpu['alpha_1'][0] == 0).any()
     assertSame(cpu, addon)
+
+def test_flat_pixels_with_tvb_are_rounding_noise_on_both():
+    # [tvb, 1] removes a flat decay entirely, so what is left is rounding: whether
+    # the amplitude comes out 0 (skipped) or 1e-12 (written), and at which grid
+    # point, differs between BLAS builds. Both must give a negligible amplitude,
+    # and every other pixel must match.
+    stack = makeStack([2.0], [1.0], seed=4)
+    stack[:2] = 60.0
     cpu, addon = fitBoth(stack, tvb=True)
-    assertSame(cpu, addon)
+    for maps in (cpu, addon):
+        a = maps['alpha_1'][:2]
+        assert (a[np.isfinite(a)] < 1e-9).all()
+    assertSame({k: v[2:] for k, v in cpu.items()}, {k: v[2:] for k, v in addon.items()})
+
+@pytest.mark.parametrize('dist_type', ['gaussian', 'lorentzian'])
+def test_window_and_tvb_match_cpu(dist_type):
+    stack = makeStack([1.5], [1.0], seed=6, tvb_counts=3.0)
+    assertSame(*fitBoth(stack, dist_type, fit_idx=np.arange(12, 120), tvb=True))
 
 def test_the_backend_handles_big_images():
     assert plugin.CKernels.dist_scan_blocked == True
@@ -91,3 +107,15 @@ def test_a_fractional_float64_stack_matches_cpu():
     stack = makeStack([2.0], [1.0], seed=8, dtype=np.float64) / 3.0 + 0.1
     assertSame(*fitBoth(stack))
     assertSame(*fitBoth(stack, tvb=True))
+
+def test_mismatched_grid_lengths_are_declined():
+    stack = makeStack([2.0], [1.0], seed=9)
+    rng = np.random.default_rng(9)
+    basis = rng.uniform(size=(30, N_BINS)).astype(np.float32)
+    bb = (basis.astype(float) ** 2).sum(axis=1)
+    pairs = np.column_stack([np.linspace(1e-9, 3e-9, 30), np.full(30, 0.2e-9)]).astype(np.float32)
+    backend = plugin.CKernels(lib)
+    args = (None, RES, N_BINS, 'gaussian', 50)
+    assert backend.batch_dist_scan_unimodal(stack, basis, bb, pairs, *args) is not None
+    assert backend.batch_dist_scan_unimodal(stack, basis, bb[:-1], pairs, *args) is None
+    assert backend.batch_dist_scan_unimodal(stack, basis, bb, pairs[:-1], *args) is None

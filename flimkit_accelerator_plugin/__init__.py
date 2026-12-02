@@ -49,29 +49,41 @@ GRID_ARGS = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64, _i64p, ctypes.c_in
              np.ctypeslib.ndpointer(np.uint8, flags='C_CONTIGUOUS')]
 
 SKETCH = 64
+SKETCH_MAX = 256
+OVERSAMPLE = 10
+
+def sketch_svd(scan, k):
+    # randomised range finder with one orthogonalised power step, fixed seed
+    rng = np.random.default_rng(0)
+    q, _ = np.linalg.qr(scan @ rng.standard_normal((scan.shape[1], k)))
+    z, _ = np.linalg.qr(scan.T @ q)
+    q, _ = np.linalg.qr(scan @ z)
+    _, s, vt = np.linalg.svd(q.T @ scan, full_matrices=False)
+    return s, vt
 
 def reduced_basis(scan):
     # right singular vectors above numpy's pinv cutoff, or None when the rank is
     # too high for them to save work over direct dot products (a float32 basis,
-    # whose rounding is full rank in float64). A large basis is sketched first
-    # (randomised range finder, one orthogonalised power step, fixed seed): 0.02 s
-    # instead of 0.4 s for 1500 x 2000, same rank and error as the full SVD. If all
-    # 64 sketch directions are above the cutoff the rank is high, so None.
+    # whose rounding is full rank in float64). A large basis is sketched first:
+    # 0.02 s instead of 0.4 s for 1500 x 2000. The sketch keeps OVERSAMPLE spare
+    # directions so components at the cutoff are not dropped, and doubles up to
+    # SKETCH_MAX when it fills; past that the scan is direct.
     n_grid, n_idx = scan.shape
     tol = max(scan.shape) * np.finfo(float).eps
-    if min(scan.shape) > 2 * SKETCH:
-        rng = np.random.default_rng(0)
-        q, _ = np.linalg.qr(scan @ rng.standard_normal((n_idx, SKETCH)))
-        z, _ = np.linalg.qr(scan.T @ q)
-        q, _ = np.linalg.qr(scan @ z)
-        _, s, vt = np.linalg.svd(q.T @ scan, full_matrices=False)
-    else:
-        _, s, vt = np.linalg.svd(scan, full_matrices=False)
+    k = SKETCH
+    while True:
+        if min(scan.shape) <= 2 * k:
+            _, s, vt = np.linalg.svd(scan, full_matrices=False)
+            break
+        s, vt = sketch_svd(scan, k)
+        if s[0] <= 0.0 or (s > s[0] * tol).sum() <= k - OVERSAMPLE:
+            break
+        if 2 * k > SKETCH_MAX:
+            return None
+        k = 2 * k
     if s.size == 0 or s[0] <= 0.0:
         return vt[:1]
     r = max(1, int((s > s[0] * tol).sum()))
-    if min(scan.shape) > 2 * SKETCH and r >= SKETCH:
-        return None
     if r * (n_idx + n_grid) >= n_grid * n_idx:
         return None
     return vt[:r]
@@ -263,11 +275,14 @@ class CKernels(PluginBackend):
         ny, nx, n_bins = stack.shape
         win = fit_window(fit_idx, n_bins)
         idx = np.arange(n_bins, dtype=np.int64) if win is None else np.ascontiguousarray(win, dtype=np.int64)
+        basis_grid = np.asarray(basis_grid)
+        tau_grid = np.asarray(tau_grid, dtype=np.float64)
+        if basis_grid.ndim != 2 or basis_grid.shape != (tau_grid.size, n_bins):
+            return None
         image = self._image(stack, min_photons)
         if image is None:
             return None
         flat, intensity, valid_idx = image
-        tau_grid = np.asarray(tau_grid, dtype=np.float64)
         maps = self._init_maps(ny, nx, 1, intensity=intensity,
                                taus_fixed_ns=np.array([np.nan]), free_tau=True)
         with_tvb = fit_tvb == True and tvb_profile is not None
@@ -345,7 +360,9 @@ class CKernels(PluginBackend):
         win = fit_window(fit_idx, n_stack)
         idx = np.arange(n_stack, dtype=np.int64) if win is None else np.ascontiguousarray(win, dtype=np.int64)
         basis = np.asarray(basis)
-        if basis.ndim != 2 or basis.shape[1] != idx.size:
+        pairs = np.asarray(param_pairs)
+        if (basis.ndim != 2 or basis.shape[1] != idx.size or np.size(bb_grid) != basis.shape[0]
+                or pairs.ndim != 2 or pairs.shape[0] != basis.shape[0]):
             return None
         image = self._image(stack, min_photons)
         if image is None:
@@ -371,7 +388,6 @@ class CKernels(PluginBackend):
         if out is None:
             return None
         best, amp, tvb, bg, numerator, expected, valid = out
-        pairs = np.asarray(param_pairs)
         calibrated = calibrated_from_terms(numerator, expected, valid.astype(bool))
         if with_tvb == True:
             # float32 arithmetic on the pairs, and only positive amplitudes, as the CPU's TVB branch
@@ -422,7 +438,7 @@ class CKernels(PluginBackend):
         win = fit_window(fit_idx, n_bins)
         idx = np.arange(n_bins, dtype=np.int64) if win is None else np.ascontiguousarray(win, dtype=np.int64)
         if estimator == 'poisson':
-            decay = np.ascontiguousarray(flat[valid_idx][:, idx], dtype=np.float32)
+            decay = np.ascontiguousarray(flat[np.ix_(valid_idx, idx)], dtype=np.float32)
             A_used = np.ascontiguousarray(A[idx], dtype=np.float64)
             return self._fixed_tau_poisson(maps, valid_idx, decay, A_used, taus_fixed,
                                            ny, nx, progress_callback, kwargs)

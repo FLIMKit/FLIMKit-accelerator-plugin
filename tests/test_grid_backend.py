@@ -66,3 +66,14 @@ def test_bad_fit_window_is_refused():
 def test_maps_have_the_cpu_keys():
     cpu, addon = fitBoth(makeStack([2.0], [1.0], seed=7))
     assert sorted(cpu) == sorted(addon)
+
+def test_mismatched_grid_lengths_are_declined():
+    stack = makeStack([2.0], [1.0], seed=9)
+    taus = np.logspace(np.log10(0.2e-9), np.log10(10e-9), 50)
+    t = np.arange(N_BINS) * RES
+    basis = np.exp(-t[None, :] / taus[:, None])
+    bb = (basis ** 2).sum(axis=1)
+    backend = plugin.CKernels(lib)
+    assert backend.batch_grid_scan_1exp(stack, basis, bb, taus, 50, False, 0) is not None
+    assert backend.batch_grid_scan_1exp(stack, basis, bb, taus[:-1], 50, False, 0) is None
+    assert backend.batch_grid_scan_1exp(stack, basis[:, :-1], bb, taus, 50, False, 0) is None
