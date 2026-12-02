@@ -134,3 +134,33 @@ def test_a_broad_distribution_reaches_the_cpu_deviance():
     cpu, addon = fitBoth(stack, dist_type='lorentzian')
     # the narrow width ends on its lower bound, where the cost is flat
     assertAsGood(stack, cpu, addon, dist_type='lorentzian', separated=False)
+
+def test_negative_bins_reach_the_cpu_deviance():
+    # a background-subtracted float stack: FLIMKit's deviance is m - d for d <= 0
+    stack = makeStack(2, seed=10, peak=200.0, bg=0.0) - 3.0
+    cpu, addon = fitBoth(stack)
+    assertAsGood(stack, cpu, addon, separated=False)
+
+@pytest.mark.parametrize('bad', ['equal', 'crossed'])
+def test_bounds_scipy_refuses_are_declined(bad):
+    backend = plugin.CKernels(lib)
+    stack = makeStack(2, seed=11)
+    p = np.array([0.8, 3.0, 0.15, 0.4, 500.0, 500.0])
+    lo = p * 0.2
+    hi = p * 5.0
+    lo[5] = 0.0
+    hi[5] = 0.0 if bad == 'equal' else -1.0
+    unit = np.array([1e-9] * 4 + [1.0] * 2)
+    assert backend.batch_dist_fit(stack, prompt(), RES, N_BINS, 2, 'gaussian', p, lo, hi, unit,
+                                  50) is None
+
+def test_progress_is_reported_during_the_fit():
+    stack = makeStack(2, ny=40, nx=55, seed=12)
+    p = np.array([0.88, 3.3, 0.135, 0.36, 1000.0, 1000.0])
+    unit = np.array([1e-9] * 4 + [1.0] * 2)
+    ticks = []
+    maps = plugin.CKernels(lib).batch_dist_fit(stack, prompt(), RES, N_BINS, 2, 'gaussian', p,
+                                               p * 0.2, p * 5.0, unit, 50,
+                                               lambda k, n: ticks.append((k, n)))
+    assert maps is not None
+    assert len(ticks) > 1 and ticks[-1] == (2200, 2200) and ticks[0][0] < 2200

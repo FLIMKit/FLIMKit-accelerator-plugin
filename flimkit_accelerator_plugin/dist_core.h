@@ -192,8 +192,9 @@ HOSTDEV void dist_normal(const dist_problem_t *P, const double *p, const double 
         double m = base;
         for (int64_t c = 0; c < nc; c++)
             m += p[2 * nc + c] * U[(c * P->n_out + i)];
-        /* below the floor the cost does not move with the model */
-        double gk = m > 1e-10 ? 1.0 - d[k] / m : 0.0;
+        /* below the floor the cost does not move with the model; where d <= 0 the
+         * deviance is m - d, so its slope is 1 */
+        double gk = m > 1e-10 ? (d[k] > 0.0 ? 1.0 - d[k] / m : 1.0) : 0.0;
         double wk = 1.0 / (m > 1.0 ? m : 1.0);
         const double *Jk = J + k * np;
         for (int64_t a = 0; a < np; a++) {

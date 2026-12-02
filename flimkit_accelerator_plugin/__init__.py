@@ -436,6 +436,9 @@ class CKernels(PluginBackend):
         p0, lo, hi, unit = [np.ascontiguousarray(v, dtype=np.float64) for v in (p0, lo, hi, unit)]
         if irf.ndim != 1 or irf.size < n_stack or any(v.shape != (3 * n_comp,) for v in (p0, lo, hi, unit)):
             return None
+        if (lo < hi).all() == False:
+            # SciPy refuses these bounds and the CPU leaves every pixel empty
+            return None
         image = self._image(stack, min_photons)
         if image is None:
             return None
@@ -459,14 +462,22 @@ class CKernels(PluginBackend):
         numerator = np.zeros(n)
         expected = np.zeros(n)
         valid = np.zeros(n, dtype=np.uint8)
-        # SciPy's least_squares settings on the CPU path: max_nfev 500, ftol and xtol 1e-8
-        rc = self._lib.flimkit_c_dist_fit(
-            flat.ctypes.data, DTYPES[flat.dtype], n_stack, pix, n, idx, idx.size, irf, irf.size,
-            float(tcspc_res), float(rep_period_s) if rep_period_s else 0.0, n_comp,
-            0 if dist_type == 'gaussian' else 1, p0, lo, hi, unit, 500, 1e-8, 1e-8,
-            out_p, cost, nfev, numerator, expected, valid)
-        if rc != 0:
-            return None
+        # SciPy's least_squares settings on the CPU path: max_nfev 500, ftol and xtol 1e-8.
+        # In blocks, so the progress bar moves: a pixel takes milliseconds.
+        block = max(1024, n // 100)
+        for lo_px in range(0, n, block):
+            hi_px = min(n, lo_px + block)
+            rc = self._lib.flimkit_c_dist_fit(
+                flat.ctypes.data, DTYPES[flat.dtype], n_stack, pix[lo_px:hi_px], hi_px - lo_px,
+                idx, idx.size, irf, irf.size, float(tcspc_res),
+                float(rep_period_s) if rep_period_s else 0.0, n_comp,
+                0 if dist_type == 'gaussian' else 1, p0, lo, hi, unit, 500, 1e-8, 1e-8,
+                out_p[lo_px:hi_px], cost[lo_px:hi_px], nfev[lo_px:hi_px], numerator[lo_px:hi_px],
+                expected[lo_px:hi_px], valid[lo_px:hi_px])
+            if rc != 0:
+                return None
+            if progress_callback is not None and hi_px < n:
+                progress_callback(hi_px, n)
         sol = out_p * unit
         tau_cs = sol[:, :n_comp]
         ws = sol[:, n_comp:2 * n_comp]
