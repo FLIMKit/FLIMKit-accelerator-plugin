@@ -154,7 +154,8 @@ __device__ static double evaluate(const args_t a, const double *p, int b,
         double mm = m > 1e-12 ? m : 1e-12, di = a.data[(size_t)b * n + i];
         cost += di > 0.0 ? 2.0 * (mm - di + di * log(di / mm)) : 2.0 * mm;
         double w = sqrt(mm > 1.0 ? mm : 1.0);
-        double ri = (m - di) / w;
+        /* the deviance's exact slope times w, as FLIMKit's nb_freetau */
+        double ri = (m > 1e-12 ? (di > 0.0 ? 1.0 - di / mm : 1.0) : 0.0) * w;
         if (want_jac) {
             for (int j = 0; j < ne; j++) {
                 jq[j] = p[ne + j] * z[j] * drdt[j] / w;

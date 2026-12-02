@@ -615,7 +615,9 @@ static double evaluate(const free_t *g, scratch_t *s, const double *p,
         cost += di > 0.0 ? 2.0 * (mm - di + di * log(di / mm)) : 2.0 * mm;
         if (want_J == 1) {
             double wi = sqrt(mm > 1.0 ? mm : 1.0);
-            s->res[q] = (m - di) / wi;
+            /* the deviance's exact slope times wi, as FLIMKit's nb_freetau */
+            double slope = m > 1e-12 ? (di > 0.0 ? 1.0 - di / mm : 1.0) : 0.0;
+            s->res[q] = slope * wi;
             for (int64_t j = 0; j < ne; j++) {
                 s->J[q * np + j] = p[ne + j] * s->z[j * n + i] * drdt[j] / wi;
                 s->J[q * np + ne + j] = s->y[j * n + i] / wi;

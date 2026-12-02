@@ -25,9 +25,12 @@ def _irf():
 def _model(irf):
     t = np.arange(N_BINS) * DT_NS
     out = np.zeros(N_BINS)
+    # circular, as the model is: the tail of each pulse wraps into the next window.
+    # A linear convolution leaves the data without it, and the fit then lands on a
+    # biased minimum; a fit that stopped early used to hide that.
     for tau in TAUS_NS:
         decay = np.exp(-t / tau)
-        out += np.convolve(irf, decay)[:N_BINS]
+        out += np.real(np.fft.ifft(np.fft.fft(irf) * np.fft.fft(decay)))
     return out / out.sum()
 
 
