@@ -621,6 +621,9 @@ class CKernels(PluginBackend):
             return None
         with_tvb = fit_tvb == True and tvb_profile is not None
         ny, nx, n_bins = stack.shape
+        if with_tvb == True and np.size(tvb_profile) != n_bins:
+            # the kernel reads the profile at every fitted bin
+            return None
         flat = flat_image(stack)
         # as FLIMKit's numba path selects pixels: the sum in the stack's own dtype
         valid_idx = np.flatnonzero(stack.reshape(ny * nx, n_bins).sum(axis=1) >= min_photons)

@@ -12,6 +12,8 @@
 #define DIST_Q 200
 #define DIST_MAX_COMP 3
 #define DIST_NP (3 * DIST_MAX_COMP)
+/* dist_step also serves the free-lifetime fit: six lifetimes, six amplitudes, a TVB scale */
+#define STEP_MAX_P 13
 /* scratch doubles for one component: rates, weights, convolved values, powers, 1 - r^N */
 #define DIST_QBUF (5 * DIST_Q)
 
@@ -222,8 +224,8 @@ HOSTDEV void dist_normal(const dist_problem_t *P, const double *p, const double 
 HOSTDEV int dist_step(const double *A, const double *g, double lam, const double *p,
                       const double *lo, const double *hi, int64_t np, double *M, double *del)
 {
-    int fixed[DIST_NP];
-    double rhs[DIST_NP], D[DIST_NP], dt[DIST_NP], mu = 0.0;
+    int fixed[STEP_MAX_P];
+    double rhs[STEP_MAX_P], D[STEP_MAX_P], dt[STEP_MAX_P], mu = 0.0;
     for (int64_t a = 0; a < np; a++) {
         double v = g[a] < 0.0 ? hi[a] - p[a] : p[a] - lo[a];
         D[a] = v > 0.0 ? sqrt(v) : 0.0;

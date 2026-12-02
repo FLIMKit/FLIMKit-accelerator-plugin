@@ -703,6 +703,123 @@ static void chi2_terms(const free_t *g, scratch_t *s, const double *p,
     g->valid[b] = ok;
 }
 
+/* The bound-aware Levenberg-Marquardt from p (cost already evaluated with the
+ * Jacobian in s); leaves the solution in p and returns its cost. */
+static double bounded_fit(const free_t *g, scratch_t *s, double *p, const double *d, double bg,
+                          double cost, int64_t *n_out)
+{
+    int64_t np = g->n_par, n_it = g->max_iter, it;
+    double pt[FREE_MAX_P], A[FREE_MAX_P * FREE_MAX_P], M[FREE_MAX_P * FREE_MAX_P];
+    double gr[FREE_MAX_P], step[FREE_MAX_P], lam = 1e-3;
+    for (it = 0; it < g->max_iter; it++) {
+        for (int64_t k = 0; k < np; k++) {
+            gr[k] = 0.0;
+            for (int64_t l = 0; l < np; l++)
+                A[k * np + l] = 0.0;
+        }
+        for (int64_t q = 0; q < g->n_fit; q++) {
+            const double *Jq = s->J + q * np;
+            for (int64_t k = 0; k < np; k++) {
+                gr[k] += Jq[k] * s->res[q];
+                for (int64_t l = 0; l <= k; l++)
+                    A[k * np + l] += Jq[k] * Jq[l];
+            }
+        }
+        for (int64_t k = 0; k < np; k++)
+            for (int64_t l = 0; l < k; l++)
+                A[l * np + k] = A[k * np + l];
+        int accepted = 0;
+        while (lam < 1e12) {
+            if (dist_step(A, gr, lam, p, g->lo, g->hi, np, M, step) == 0) {
+                double dp = 0.0, pn = 0.0;
+                for (int64_t k = 0; k < np; k++) {
+                    double v = p[k] + step[k];
+                    pt[k] = v < g->lo[k] ? g->lo[k] : (v > g->hi[k] ? g->hi[k] : v);
+                    dp += (pt[k] - p[k]) * (pt[k] - p[k]);
+                    pn += p[k] * p[k];
+                }
+                if (dp == 0.0)
+                    break;
+                double ct = evaluate(g, s, pt, d, bg, 0);
+                if (ct < cost) {
+                    /* gr and A are half the cost's gradient and curvature */
+                    double pred = 0.0;
+                    for (int64_t k = 0; k < np; k++) {
+                        double s2 = 0.0;
+                        for (int64_t l = 0; l < np; l++)
+                            s2 += A[k * np + l] * (pt[l] - p[l]);
+                        pred -= (pt[k] - p[k]) * (gr[k] + 0.5 * s2);
+                    }
+                    double ratio = pred > 0.0 ? 0.5 * (cost - ct) / pred : 0.0;
+                    double rel = (cost - ct) / (cost > 1e-300 ? cost : 1e-300);
+                    memcpy(p, pt, sizeof(double) * (size_t)np);
+                    cost = evaluate(g, s, p, d, bg, 1);
+                    if (ratio > 0.75)
+                        lam = lam * 0.1 > 1e-12 ? lam * 0.1 : 1e-12;
+                    else if (ratio < 0.25)
+                        lam *= 4.0;
+                    accepted = ((rel < g->tol && ratio > 0.25)
+                                || sqrt(dp) < g->tol * (g->tol + sqrt(pn))) ? 2 : 1;
+                    break;
+                }
+            }
+            lam *= 10.0;
+        }
+        if (accepted != 1) {
+            n_it = it;
+            break;
+        }
+    }
+    *n_out = n_it;
+    return cost;
+}
+
+/* A fit at heavy pile-up can end with a component dropped: its amplitude at 0,
+ * or its lifetime merged with another's, where SciPy keeps a small short one,
+ * or the TVB scale at 0. Such a component restarts from its starting lifetime
+ * with 5 per cent of the amplitude (the TVB from its start), the others where
+ * they are, and the lower of the two fits stays. */
+static void revive(const free_t *g, scratch_t *s, double *p, const double *d, double bg,
+                   double *cost, int64_t *n_it)
+{
+    int64_t ne = g->n_exp, np = g->n_par;
+    double total = 0.0, q[FREE_MAX_P];
+    for (int64_t j = 0; j < ne; j++)
+        total += p[ne + j];
+    if ((total > 0.0) == 0)
+        return;
+    int dead = 0;
+    memcpy(q, p, sizeof(double) * (size_t)np);
+    for (int64_t j = 0; j < ne; j++) {
+        int gone = p[ne + j] < 1e-3 * total;
+        for (int64_t k = 0; k < ne; k++)
+            if (k != j && fabs(p[j] - p[k]) < 0.01 * p[k] && p[ne + j] < p[ne + k])
+                gone = 1;
+        if (gone) {
+            double t = g->p0[j], a = 0.05 * total;
+            q[j] = t < g->lo[j] ? g->lo[j] : (t > g->hi[j] ? g->hi[j] : t);
+            q[ne + j] = a > g->hi[ne + j] ? g->hi[ne + j] : a;
+            dead = 1;
+        }
+    }
+    /* a TVB scale that fell onto 0 restarts from its starting value */
+    if (g->tvb != NULL && p[2 * ne] < 1e-3 * g->p0[2 * ne]) {
+        q[2 * ne] = g->p0[2 * ne];
+        dead = 1;
+    }
+    if (dead == 0)
+        return;
+    int64_t it2;
+    double c2 = bounded_fit(g, s, q, d, bg, evaluate(g, s, q, d, bg, 1), &it2);
+    if (c2 < *cost) {
+        memcpy(p, q, sizeof(double) * (size_t)np);
+        *cost = c2;
+        *n_it += it2;
+    }
+    /* leave s describing p, as the caller expects */
+    evaluate(g, s, p, d, bg, 0);
+}
+
 static void free_chunk(void *work, void *local, int64_t lo, int64_t hi)
 {
     const free_t *g = (const free_t *)work;
@@ -720,6 +837,17 @@ static void free_chunk(void *work, void *local, int64_t lo, int64_t hi)
         double lam = 1e-3;
         double cost = evaluate(g, s, p, d, g->bg[b], 1);
         int64_t n_it = g->max_iter, it;
+        if (g->n_sync_model > 0.0) {
+            /* pile-up in the model: no numba fit to mirror, FLIMKit's reference is
+             * SciPy's trf. Bound-aware steps as the distribution fit takes them: at
+             * heavy pile-up the clipped steps below lost a component on 39 of 192
+             * pixels (up to 1.6 above SciPy), these on 12 (up to 0.5) and went lower
+             * than SciPy on 64. With TVB or four to six exponentials the clipped steps
+             * do better (bound-aware ones stop early on flat four-exponential costs). */
+            cost = bounded_fit(g, s, p, d, g->bg[b], cost, &n_it);
+            revive(g, s, p, d, g->bg[b], &cost, &n_it);
+        }
+        else
         for (it = 0; it < g->max_iter; it++) {
             for (int64_t k = 0; k < np; k++) {
                 gr[k] = 0.0;
@@ -784,6 +912,10 @@ static void free_chunk(void *work, void *local, int64_t lo, int64_t hi)
                 break;
             }
         }
+        /* TVB or four to six exponentials: no numba fit to mirror, so a dropped
+         * component gets the same second chance as with pile-up in the model */
+        if (g->n_sync_model <= 0.0 && (g->tvb != NULL || g->n_exp > MAX_EXP))
+            revive(g, s, p, d, g->bg[b], &cost, &n_it);
         memcpy(g->out_p + b * np, p, sizeof(double) * (size_t)np);
         g->out_cost[b] = cost;
         g->out_iter[b] = isfinite(cost) ? (int32_t)n_it : -1;
