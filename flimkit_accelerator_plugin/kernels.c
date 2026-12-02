@@ -201,7 +201,9 @@ static int parallel_for_chunked(chunk_fn fn, local_new_fn local_new, void *work,
 
 static int parallel_for(chunk_fn fn, local_new_fn local_new, void *work, int64_t n)
 {
-    return parallel_for_chunked(fn, local_new, work, n, CHUNK);
+    /* CHUNK pixels a take, fewer on a small image so every thread gets about four */
+    int64_t per = n / (4 * (int64_t)flimkit_c_threads());
+    return parallel_for_chunked(fn, local_new, work, n, per < 1 ? 1 : (per < CHUNK ? per : CHUNK));
 }
 
 typedef struct {
