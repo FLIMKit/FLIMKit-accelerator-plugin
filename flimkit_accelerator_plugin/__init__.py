@@ -5,7 +5,7 @@ import time
 
 import numpy as np
 
-from flimkit.FLIM.fit_tools import TAU_FIT_UNIT_S, calibrated_from_terms
+from flimkit.FLIM.fit_tools import TAU_FIT_UNIT_S, calibrated_from_terms, distribution_dof
 from flimkit.GPU import PluginBackend
 from flimkit.GPU._base import fit_window, subset_solvers
 from flimkit.plugins import fit_backend
@@ -16,7 +16,7 @@ except ImportError:
     get_setting = None
     register_setting = None
 
-__version__ = '0.5.0'
+__version__ = '0.6.0'
 FLIMKIT_PLUGIN_API = 1
 ABI_VERSION = 8
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -48,7 +48,7 @@ GRID_ARGS = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64, _i64p, ctypes.c_in
              np.ctypeslib.ndpointer(np.int32, flags='C_CONTIGUOUS'), _f64, _f64, _f64, _f64, _f64,
              np.ctypeslib.ndpointer(np.uint8, flags='C_CONTIGUOUS')]
 
-def grid_tables(basis_fit, tvb_f=None):
+def grid_tables(basis_fit, tvb_f=None, bb=None):
     # per image, small: the scanned basis (TVB-projected when there is a TVB
     # profile), its row norms, and its SVD kept to rounding for the kernels
     basis = np.ascontiguousarray(basis_fit, dtype=np.float64)
@@ -63,13 +63,14 @@ def grid_tables(basis_fit, tvb_f=None):
         up = np.linalg.pinv(U)
         scan = basis - (basis @ up.T) @ U.T
         has_tvb = 1
-    bb = np.maximum((scan ** 2).sum(axis=1), 1e-20)
+    if bb is None or tvb_f is not None:
+        bb = np.maximum((scan ** 2).sum(axis=1), 1e-20)
     u, s, vt = np.linalg.svd(scan, full_matrices=False)
     r = 1
     if s.size > 0 and s[0] > 0.0:
         r = max(1, int((s > s[0] * max(scan.shape) * np.finfo(float).eps).sum()))
     return dict(vt=np.ascontiguousarray(vt[:r]), w=np.ascontiguousarray(u[:, :r] * s[:r]),
-                bb=np.ascontiguousarray(bb), basis=basis, tvb=tvb,
+                bb=np.ascontiguousarray(bb, dtype=np.float64), basis=basis, tvb=tvb,
                 up=np.ascontiguousarray(up), has_tvb=has_tvb)
 
 def library_name():
@@ -165,6 +166,8 @@ def flat_image(stack):
 class CKernels(PluginBackend):
     estimators = ('nnls', 'poisson')
     free_tau_rep_period = True
+    # the distribution scan is split into blocks, so FLIMKit's 1 GB limit need not apply
+    dist_scan_blocked = True
 
     def __init__(self, lib, cuda=None):
         self._lib = lib
@@ -245,6 +248,31 @@ class CKernels(PluginBackend):
         t = grid_tables(np.asarray(basis_grid, dtype=np.float64)[:, idx],
                         np.asarray(tvb_profile, dtype=np.float64)[idx] if with_tvb == True else None)
         n_sync = float(n_sync_px) if (correct_pileup == True and n_sync_px > 0) else 0.0
+        out = self._grid_scan(flat, valid_idx, idx, t, n_sync, ('grid', tau_grid.size))
+        if out is None:
+            return None
+        best, amp, tvb, bg, numerator, expected, valid = out
+        # fitters.py:1229-1245: only pixels with a positive amplitude, chi2 over n_idx - 2
+        good = amp > 0
+        yi, xi = np.unravel_index(valid_idx[good], (ny, nx))
+        tau_ns = tau_grid[best[good]] * 1e9
+        maps['tau_1'][yi, xi] = tau_ns
+        maps['tau_mean_amp'][yi, xi] = tau_ns
+        maps['tau_mean_int'][yi, xi] = tau_ns
+        maps['alpha_1'][yi, xi] = amp[good]
+        maps['frac_1'][yi, xi] = 1.0
+        maps['chi2_r'][yi, xi] = numerator[good] / max(idx.size - 2, 1)
+        maps['calibrated_chi2_r'][yi, xi] = calibrated_from_terms(
+            numerator, expected, valid.astype(bool))[good]
+        if with_tvb == True:
+            maps['tvb_scale'][yi, xi] = tvb[good]
+        if progress_callback is not None:
+            progress_callback(valid_idx.size, valid_idx.size)
+        return maps
+
+    def _grid_scan(self, flat, valid_idx, idx, t, n_sync, kind):
+        # the scan kernels on every valid pixel; None if the kernels refuse
+        n_bins = flat.shape[1]
         pix = np.ascontiguousarray(valid_idx, dtype=np.int64)
         n = pix.size
         best = np.zeros(n, dtype=np.int32)
@@ -266,27 +294,70 @@ class CKernels(PluginBackend):
             if fn is cu_fn:
                 args.append(int(self.block_bytes()))
             return fn(*args)
-        key = ('grid', tau_grid.size, n_bins, idx.size, with_tvb, n_sync > 0, flat.dtype.str)
+        key = kind + (n_bins, idx.size, t['has_tvb'], n_sync > 0, flat.dtype.str)
         rc = self._run('grid', key, n, self._lib.flimkit_c_grid_scan_1exp, cu_fn, call)
         if rc == -3:
             raise ValueError('coates_pileup_correction needs the excitation-pulse count N_sync; '
                              'N_sync must exceed the photon count.')
         if rc != 0:
             return None
-        # fitters.py:1229-1245: only pixels with a positive amplitude, chi2 over n_idx - 2
-        good = amp > 0
-        yi, xi = np.unravel_index(valid_idx[good], (ny, nx))
-        tau_ns = tau_grid[best[good]] * 1e9
-        maps['tau_1'][yi, xi] = tau_ns
-        maps['tau_mean_amp'][yi, xi] = tau_ns
-        maps['tau_mean_int'][yi, xi] = tau_ns
-        maps['alpha_1'][yi, xi] = amp[good]
-        maps['frac_1'][yi, xi] = 1.0
-        maps['chi2_r'][yi, xi] = numerator[good] / max(idx.size - 2, 1)
-        maps['calibrated_chi2_r'][yi, xi] = calibrated_from_terms(
-            numerator, expected, valid.astype(bool))[good]
+        return best, amp, tvb, bg, numerator, expected, valid
+
+    def batch_dist_scan_unimodal(self, stack, basis, bb_grid, param_pairs, irf_fixed, tcspc_res,
+                                 n_bins, dist_type, min_photons, progress_callback=None,
+                                 tvb_profile=None, fit_tvb=False, fit_idx=None, **kwargs):
+        # fitters.py:1786-1880: the lifetime scan over (centre, width) pairs, no pile-up
+        ny, nx, n_stack = stack.shape
+        win = fit_window(fit_idx, n_stack)
+        idx = np.arange(n_stack, dtype=np.int64) if win is None else np.ascontiguousarray(win, dtype=np.int64)
+        basis = np.asarray(basis)
+        if basis.ndim != 2 or basis.shape[1] != idx.size:
+            return None
+        image = self._image(stack, min_photons)
+        if image is None:
+            return None
+        flat, intensity, valid_idx = image
+        with_tvb = fit_tvb == True and tvb_profile is not None
+        maps = dict(intensity=intensity)
+        for key in ('tau_mean_amp', 'tau_mean_int', 'chi2_r', 'calibrated_chi2_r', 'tau_center_1',
+                    'width_1', 'alpha_1', 'frac_1') + (('tvb_scale',) if with_tvb == True else ()):
+            maps[key] = np.full((ny, nx), np.nan)
+        if valid_idx.size == 0:
+            return maps
+        # the CPU scans the float32 basis in float64, with the hook's float32 row norms
+        # without TVB and float64 norms of the projected basis with it
+        t = grid_tables(basis.astype(np.float64),
+                        np.asarray(tvb_profile, dtype=np.float64)[idx] if with_tvb == True else None,
+                        bb=np.asarray(bb_grid).astype(np.float64))
+        out = self._grid_scan(flat, valid_idx, idx, t, 0.0, ('dist', basis.shape[0]))
+        if out is None:
+            return None
+        best, amp, tvb, bg, numerator, expected, valid = out
+        pairs = np.asarray(param_pairs)
+        calibrated = calibrated_from_terms(numerator, expected, valid.astype(bool))
         if with_tvb == True:
-            maps['tvb_scale'][yi, xi] = tvb[good]
+            # float32 arithmetic on the pairs, and only positive amplitudes, as the CPU's TVB branch
+            good = amp > 0
+            tau = pairs[best, 0]
+            w = pairs[best, 1]
+            dof = distribution_dof(idx.size, 1, True)
+            maps['tvb_scale'].flat[valid_idx[good]] = tvb[good]
+        else:
+            good = np.ones(amp.size, dtype=bool)
+            tau = pairs[best, 0].astype(np.float64)
+            w = pairs[best, 1].astype(np.float64)
+            dof = distribution_dof(idx.size, 1, False)
+        at = valid_idx[good]
+        tau = tau[good]
+        w = w[good]
+        maps['tau_center_1'].flat[at] = tau * 1e9
+        maps['width_1'].flat[at] = w * 1e9
+        maps['alpha_1'].flat[at] = amp[good]
+        maps['frac_1'].flat[at] = 1.0
+        maps['tau_mean_amp'].flat[at] = tau * 1e9
+        maps['tau_mean_int'].flat[at] = (tau + w ** 2 / np.maximum(tau, 1e-15)) * 1e9
+        maps['chi2_r'].flat[at] = numerator[good] / dof
+        maps['calibrated_chi2_r'].flat[at] = calibrated[good]
         if progress_callback is not None:
             progress_callback(valid_idx.size, valid_idx.size)
         return maps

@@ -1,0 +1,82 @@
+import numpy as np
+import pytest
+
+import flimkit_accelerator_plugin as plugin
+from flimkit.FLIM.fitters import fit_per_pixel_dist
+from test_fixed_tau_backend import N_BINS, NX, NY, RES, irf, makeStack, tvbProfile
+from test_device_setting import Recorder
+
+lib = plugin.load_library()
+pytestmark = pytest.mark.skipif(lib is None, reason='run build.py first')
+
+class Spy(plugin.CKernels):
+    def __init__(self, lib, cuda=None):
+        plugin.CKernels.__init__(self, lib, cuda)
+        self.results = []
+
+    def batch_dist_scan_unimodal(self, *args, **kwargs):
+        maps = plugin.CKernels.batch_dist_scan_unimodal(self, *args, **kwargs)
+        self.results.append(maps)
+        return maps
+
+def fitBoth(stack, dist_type='gaussian', fit_idx=None, tvb=False, backend=None):
+    popt = np.array([2.0e-9, 0.5e-9, 1.0, 0.0])
+    kw = dict(stack=stack, tcspc_res=RES, n_bins=N_BINS, irf_prompt=irf(), global_popt=popt,
+              n_components=1, dist_type=dist_type, fit_bg=False, min_photons=50,
+              fit_idx=fit_idx, n_tau_grid=40, n_width_grid=20)
+    if tvb == True:
+        kw.update(tvb_profile=tvbProfile(), fit_tvb=True)
+    backend = backend or Spy(lib)
+    cpu = fit_per_pixel_dist(**kw, use_gpu=False)
+    addon = fit_per_pixel_dist(**kw, gpu_backend=backend)
+    assert len(backend.results) == 1 and backend.results[0] is not None, 'add-on declined'
+    return cpu, addon
+
+def assertSame(cpu, addon):
+    assert sorted(cpu) == sorted(addon)
+    assert np.array_equal(cpu['intensity'], addon['intensity'])
+    for key in cpu:
+        a = np.asarray(cpu[key], dtype=float)
+        b = np.asarray(addon[key], dtype=float)
+        assert np.array_equal(np.isnan(a), np.isnan(b)), key
+        if key in ('tau_center_1', 'width_1', 'tau_mean_amp', 'tau_mean_int', 'frac_1'):
+            # grid values: must be the same grid point, so exactly equal
+            assert np.array_equal(a, b, equal_nan=True), key
+        else:
+            # counts: 1e-9 of a photon is rounding (a flat pixel's TVB scale is 0 +- 5e-12)
+            assert np.allclose(a, b, rtol=1e-9, atol=1e-9, equal_nan=True), key
+
+@pytest.mark.parametrize('dist_type', ['gaussian', 'lorentzian'])
+def test_matches_cpu(dist_type):
+    assertSame(*fitBoth(makeStack([2.0], [1.0]), dist_type))
+
+def test_window_matches_cpu():
+    assertSame(*fitBoth(makeStack([1.5], [1.0], seed=1), fit_idx=np.arange(12, 120)))
+
+@pytest.mark.parametrize('dist_type', ['gaussian', 'lorentzian'])
+def test_tvb_matches_cpu(dist_type):
+    assertSame(*fitBoth(makeStack([2.0], [1.0], seed=2, tvb_counts=3.0), dist_type, tvb=True))
+
+@pytest.mark.parametrize('dtype', [np.uint16, np.float64])
+def test_other_dtypes_match_cpu(dtype):
+    assertSame(*fitBoth(makeStack([2.0], [1.0], seed=3, dtype=dtype)))
+
+def test_zero_amplitude_pixels_follow_the_cpu():
+    # flat pixels: amplitude 0, written by the CPU without TVB, skipped with TVB
+    stack = makeStack([2.0], [1.0], seed=4)
+    stack[:2] = 60.0
+    cpu, addon = fitBoth(stack)
+    assert np.isfinite(cpu['alpha_1'][0]).all() and (cpu['alpha_1'][0] == 0).any()
+    assertSame(cpu, addon)
+    cpu, addon = fitBoth(stack, tvb=True)
+    assertSame(cpu, addon)
+
+def test_the_backend_handles_big_images():
+    assert plugin.CKernels.dist_scan_blocked == True
+
+def test_cuda_through_the_device_setting(monkeypatch):
+    monkeypatch.setenv('FLIMKIT_ACCEL_DEVICE', 'gpu')
+    cu = Recorder(lib, cuda=True)
+    backend = Spy(lib, cu)
+    assertSame(*fitBoth(makeStack([2.0], [1.0], seed=5), backend=backend))
+    assert cu.calls == ['flimkit_cu_grid_scan_1exp']
