@@ -1,6 +1,6 @@
 # flimkit-accelerator-plugin
 
-A [FLIMKit](https://github.com/FLIMKit/FLIMKit) fit backend written in C and loaded with `ctypes`, registered through the `@fit_backend` add-on hook. There is a CUDA build of the free-lifetime kernel as well, used when nvcc was on PATH at build time and a card is present.
+A [FLIMKit](https://github.com/FLIMKit/FLIMKit) fit backend written in C and loaded with `ctypes`, registered through the `@fit_backend` add-on hook. There is a CUDA build of the kernels as well, used when `build.py` found nvcc and a card is present.
 
 It runs FLIMKit's fixed-lifetime `nnls` fit exactly, for one to three components, with or without a fit window, a time-varying background and Coates pile-up correction. For each pixel it estimates the background, corrects for pile-up, projects onto every subset of the basis columns and keeps the best non-negative one, which is FLIMKit's own `pick_nnls` and gives the true NNLS solution. All of that runs in C, reading the image in place in its own dtype (uint16, uint32, float32 or float64), so the image is never copied in Python. The maps match FLIMKit's CPU path (scipy `nnls` per pixel) to 1e-9 relative or better: on the pigskin image (1024×1024 pixels, 1024 bins) to 2e-14 ns in the mean lifetimes, on 54 tiles sampled from seven PicoQuant collections to 8e-10, and on 400 low-count datasets to 4e-11. On the pigskin image a fit took 2.0–3.2 s on a 10-core Mac against 47–72 s on FLIMKit's CPU path and 13–25 s with MLX, and 0.37–1.0 s on 48 threads of a Threadripper PRO 7965WX against 44–64 s on the CPU and 2.3–28 s with torch on an RTX A5000. `kernels.cu` has the same fit for an NVIDIA card, sharing the per-pixel code in `nnls_core.h`; on that machine it took 0.76 s against 0.32 s for C with the background median, and 1.27 s against 2.0 s with a time-varying background. Which one runs is a setting, Auto by default (see [Choosing CPU or GPU](#choosing-cpu-or-gpu)).
 
@@ -49,7 +49,7 @@ That needs a C compiler:
 - **Linux:** gcc or clang.
 - **macOS:** the Xcode command line tools.
 - **Windows:** `pip install ziglang`, which carries its own C compiler and Windows C runtime, so Visual Studio is not needed. MSVC works too if you have it. Zig's first Windows build takes a few minutes while it builds that runtime, and seconds after.
-- **CUDA, optional:** nvcc from the CUDA toolkit. `build.py` builds the GPU kernel when it finds nvcc and skips it otherwise, so nothing breaks without it. `--no-cuda` skips it anyway. A local build uses `-arch=native`, so it compiles for the cards in that machine and nothing else, which is what you want on hardware the CI matrix does not cover, a Jetson for instance. Without a visible card it falls back to nvcc's default, which is an sm_52 binary plus PTX that every newer card has to compile for itself on first load.
+- **CUDA, optional:** nvcc from the CUDA toolkit, 12 or 13. `build.py` looks for it on PATH, then in `CUDA_PATH`, `CUDA_HOME`, `/usr/local/cuda` and `/opt/cuda`, builds the GPU kernel when it finds it and skips it otherwise, so nothing breaks without it. `--no-cuda` skips it anyway. It compiles for the compute capabilities `nvidia-smi` reports, every card in the machine, or for the list in `CUDA_ARCHS` (`8.6,7.5`); without either it falls back to nvcc's default. CUDA 13 dropped cards older than compute capability 7.5. Built with CUDA 13.1 and gcc 15 on Ubuntu 26.04 for an RTX A5000 and a TITAN RTX, all the CUDA tests pass.
 
 No Python headers are needed, and nothing has to be installed for the threads.
 
@@ -67,7 +67,7 @@ It has to be installed as a folder, not as a wheel. Python cannot load compiled 
 
 **Free lifetime**, up to three exponentials, including a fit window and pile-up correction of the data. It takes FLIMKit's incomplete-decay term, a laser pulse period that adds the decay left over from earlier pulses, and advertises that with `free_tau_rep_period`, so FLIMKit only sends a period to a build that models it. It declines a time-varying background, pile-up folded into the model, and more than three components. It is the same projected Levenberg-Marquardt as FLIMKit's numba kernel, step for step, so the two agree: on 16,384 pixels at 256 bins the lifetime, amplitude, fraction and χ² maps match to 1e-14 relative, and kernel against kernel on the same inputs the parameters sit 1.7e-12 apart with identical iteration counts.
 
-One-exponential scans and distribution fits are left to FLIMKit.
+Distribution fits with two or more components and the summed DE fit are left to FLIMKit.
 
 | Fit | Where it runs | µs/px, 16,384 px at 256 bins, 10-core M4 |
 |---|---|---|

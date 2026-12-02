@@ -27,3 +27,16 @@ def test_cuda_arch_flags_support_multiple_visible_gpus(monkeypatch):
     assert '-gencode=arch=compute_86,code=sm_86' in flags
     assert '-gencode=arch=compute_86,code=compute_86' in flags
     assert '-arch=native' not in flags
+
+def test_nvcc_is_found_in_the_cuda_folder_when_not_on_path(monkeypatch, tmp_path):
+    nvcc = tmp_path / 'bin' / ('nvcc.exe' if build.sys.platform == 'win32' else 'nvcc')
+    nvcc.parent.mkdir()
+    nvcc.write_text('')
+    nvcc.chmod(0o755)
+    monkeypatch.delenv('NVCC', raising=False)
+    monkeypatch.setattr(build.shutil, 'which', lambda name: None)
+    monkeypatch.setenv('CUDA_PATH', str(tmp_path))
+    assert build.find_nvcc() == str(nvcc)
+    monkeypatch.delenv('CUDA_PATH')
+    monkeypatch.setattr(build, 'CUDA_DIRS', [])
+    assert build.find_nvcc() is None

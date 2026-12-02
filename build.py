@@ -95,11 +95,25 @@ def build():
     print('Built ' + out + ' (' + str(lib.flimkit_c_threads()) + ' thread(s))')
     return out
 
+# where the CUDA installers put the toolkit when it is not on PATH
+CUDA_DIRS = ['/usr/local/cuda', '/opt/cuda']
+
+def find_nvcc():
+    nvcc = os.environ.get('NVCC') or shutil.which('nvcc')
+    if nvcc is not None:
+        return nvcc
+    name = 'nvcc.exe' if sys.platform == 'win32' else 'nvcc'
+    roots = [os.environ.get('CUDA_PATH'), os.environ.get('CUDA_HOME')] + CUDA_DIRS
+    for root in roots:
+        if root is not None and os.path.isfile(root + os.sep + 'bin' + os.sep + name):
+            return root + os.sep + 'bin' + os.sep + name
+    return None
+
 def build_cuda():
     out = PKG + os.sep + cuda_target()
-    nvcc = os.environ.get('NVCC') or shutil.which('nvcc')
+    nvcc = find_nvcc()
     if nvcc is None:
-        print('No nvcc on PATH, skipping the CUDA kernel. The add-on fits on the CPU.')
+        print('No nvcc found, skipping the CUDA kernel. The add-on fits on the CPU.')
         return None
     arch_flags = cuda_arch_flags()
     base = [nvcc, '-O3', '-shared', '-o', out]
