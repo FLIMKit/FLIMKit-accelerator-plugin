@@ -19,7 +19,7 @@ Requires a FLIMKit with the `@fit_backend` hook.
 | `flimkit_accelerator_plugin/kernels.c` | The C kernels: exact `nnls` fixed lifetime, Poisson fixed lifetime and free lifetime |
 | `flimkit_accelerator_plugin/nnls_core.h` | The per-pixel `nnls` code (background, pile-up, subset projection, χ²) shared by the C and CUDA kernels |
 | `flimkit_accelerator_plugin/grid_core.h` | The per-pixel one-component lifetime scan, shared the same way |
-| `flimkit_accelerator_plugin/kernels.cu` | The CUDA build of the free-lifetime, Poisson and `nnls` kernels |
+| `flimkit_accelerator_plugin/kernels.cu` | The CUDA build of the free-lifetime, Poisson, `nnls` and one-component scan kernels |
 | `flimkit_accelerator_plugin/__init__.py` | Finds the shared library next to itself, declares its argument types, and wraps it as a backend whose `batch_fixed_tau` fills FLIMKit's maps |
 | `build.py` | Compiles the library for this machine and, with `--install`, copies the plugin folder into `~/.flimkit/plugins/` |
 

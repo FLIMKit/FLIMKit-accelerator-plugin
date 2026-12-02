@@ -130,3 +130,12 @@ def test_the_setting_is_registered_when_flimkit_has_settings():
                                  default='auto')
     assert [v for v, _ in plugin.DEVICES] == ['auto', 'cpu', 'gpu']
     assert plugins.get_setting(plugin.DEVICE_SETTING) == 'auto'
+
+def test_a_pileup_refusal_on_cuda_is_not_retried_on_c(device, capsys):
+    device('gpu')
+    c = Recorder(lib)
+    cu = Recorder(lib, rc=-3, cuda=True)
+    with pytest.raises(ValueError, match='N_sync'):
+        fit(plugin.CKernels(c, cu))
+    assert c.calls == []
+    assert 'failed' not in capsys.readouterr().out

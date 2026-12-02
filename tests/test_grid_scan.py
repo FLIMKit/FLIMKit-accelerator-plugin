@@ -51,7 +51,7 @@ def cpuScan(row, basis_fit, idx, tvb_f=None, n_sync=0.0):
         v = (y - amp * basis_fit[g]) @ Up.T
         tvb, bg = max(v[0], 0.0), v[1]
         model = amp * basis_fit[g] + tvb * tvb_f + bg
-        return g, amp, tvb, bg, y, model, costs
+        return g, amp, tvb, bg, y, model, costs, float((yp ** 2).sum())
     bg = estimate_bg(row, int(np.argmax(row)))
     d = np.maximum(row - bg, 0.0)
     if n_sync > 0:
@@ -62,9 +62,9 @@ def cpuScan(row, basis_fit, idx, tvb_f=None, n_sync=0.0):
     g = int(np.argmin(costs))
     amp = max(bd[g] / bb[g], 0.0)
     model = amp * basis_fit[g] + bg
-    return g, amp, 0.0, bg, row[idx], model, costs
+    return g, amp, 0.0, bg, row[idx], model, costs, float((y ** 2).sum())
 
-def runScan(stack, idx=None, tvb=None, n_sync=0.0, cuda=None, budget=1 << 28, rank_scale=1.0):
+def runScan(stack, idx=None, tvb=None, n_sync=0.0, cuda=None, budget=1 << 28):
     B, _ = basisGrid(stack.shape[1])
     n_rows, n_bins = stack.shape
     idx = np.arange(n_bins, dtype=np.int64) if idx is None else np.asarray(idx, dtype=np.int64)
@@ -88,11 +88,12 @@ def checkAgainstCpu(stack, idx=None, tvb=None, n_sync=0.0):
     assert rc == 0
     flips = 0
     for p in range(stack.shape[0]):
-        g, amp, tv, bg, data, model, costs = cpuScan(stack[p], basis_fit, idx,
+        g, amp, tv, bg, data, model, costs, dsq = cpuScan(stack[p], basis_fit, idx,
                                                     None if tvb is None else tvb[idx], n_sync)
         if out['best'][p] != g:
             # only a genuine tie may differ
-            gap = abs(costs[out['best'][p]] - costs[g]) / max(abs(costs[g]), 1e-300)
+            # rounding in the cost scales with |y|^2, the term both costs share
+            gap = abs(costs[out['best'][p]] - costs[g]) / max(dsq, 1e-300)
             assert gap < 1e-12, (p, out['best'][p], g, gap)
             flips += 1
             continue

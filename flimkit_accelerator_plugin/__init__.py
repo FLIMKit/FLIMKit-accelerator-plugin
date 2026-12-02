@@ -182,7 +182,8 @@ class CKernels(PluginBackend):
                 use = self._timed(name, key, n, c_fn, cu_fn, call)
         if use == 'CUDA':
             rc = call(cu_fn, 0, n)
-            if rc == 0:
+            # -3 is the data (N_sync too small), which C would refuse the same way
+            if rc == 0 or rc == -3:
                 return rc
             print('  [per-pixel] add-on CUDA ' + name + ' fit failed (' + str(rc)
                   + '), using the C kernel')
