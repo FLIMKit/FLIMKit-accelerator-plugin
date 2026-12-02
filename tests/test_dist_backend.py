@@ -34,8 +34,11 @@ def fitBoth(stack, dist_type='gaussian', fit_idx=None, tvb=False, backend=None):
 
 def assertSame(cpu, addon):
     assert sorted(cpu) == sorted(addon)
-    assert np.array_equal(cpu['intensity'], addon['intensity'])
+    # summed in order in C, pairwise by numpy: equal for counts, an ulp apart otherwise
+    assert np.allclose(cpu['intensity'], addon['intensity'], rtol=1e-14, atol=0)
     for key in cpu:
+        if key == 'intensity':
+            continue
         a = np.asarray(cpu[key], dtype=float)
         b = np.asarray(addon[key], dtype=float)
         assert np.array_equal(np.isnan(a), np.isnan(b)), key
@@ -82,3 +85,9 @@ def test_the_float32_basis_is_scanned_directly_on_c_even_in_gpu_mode(monkeypatch
     backend = Spy(lib, cu)
     assertSame(*fitBoth(makeStack([2.0], [1.0], seed=5), backend=backend))
     assert cu.calls == []
+
+def test_a_fractional_float64_stack_matches_cpu():
+    # the CPU distribution scan reads the stack as float32
+    stack = makeStack([2.0], [1.0], seed=8, dtype=np.float64) / 3.0 + 0.1
+    assertSame(*fitBoth(stack))
+    assertSame(*fitBoth(stack, tvb=True))

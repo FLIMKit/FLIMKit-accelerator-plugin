@@ -351,6 +351,10 @@ class CKernels(PluginBackend):
         if image is None:
             return None
         flat, intensity, valid_idx = image
+        if flat.dtype == np.float64:
+            # the CPU distribution scan reads the stack as float32 (fitters.py:1808);
+            # integer dtypes are exact in float32 and stay in place
+            flat = np.ascontiguousarray(flat, dtype=np.float32)
         with_tvb = fit_tvb == True and tvb_profile is not None
         maps = dict(intensity=intensity)
         for key in ('tau_mean_amp', 'tau_mean_int', 'chi2_r', 'calibrated_chi2_r', 'tau_center_1',
