@@ -16,9 +16,9 @@ except ImportError:
     get_setting = None
     register_setting = None
 
-__version__ = '0.6.0'
+__version__ = '0.7.0'
 FLIMKIT_PLUGIN_API = 1
-ABI_VERSION = 9
+ABI_VERSION = 10
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEVICE_SETTING = 'accelerator.device'
 DEVICE_LABEL = 'Accelerator add-on fits on'
@@ -189,6 +189,12 @@ def load_library(path=None):
     lib.flimkit_c_free_tau.argtypes = [f64, f64, f64, i64, i64, i64, f64, i64p, i64, f, f,
                                        f64, f64, f64, i64, f, f64, f64, i32p, f64, f64, u8]
     lib.flimkit_c_free_tau.restype = ctypes.c_int
+    lib.flimkit_c_dist_model.argtypes = [f64, f64, i64, i64, f64, i64, f, f, f, i64, f64]
+    lib.flimkit_c_dist_model.restype = ctypes.c_int
+    lib.flimkit_c_dist_fit.argtypes = [vp, i64, i64, i64p, i64, i64p, i64, f64, i64, f, f, i64,
+                                       i64, f64, f64, f64, f64, i64, f, f, f64, f64, i32p,
+                                       f64, f64, u8]
+    lib.flimkit_c_dist_fit.restype = ctypes.c_int
     return lib
 
 MAX_EXP = 3
@@ -414,6 +420,71 @@ class CKernels(PluginBackend):
         maps['calibrated_chi2_r'].flat[at] = calibrated[good]
         if progress_callback is not None:
             progress_callback(valid_idx.size, valid_idx.size)
+        return maps
+
+    def batch_dist_fit(self, stack, irf, tcspc_res, n_bins, n_components, dist_type, p0, lo, hi,
+                       unit, min_photons, progress_callback=None, fit_idx=None, rep_period_s=None,
+                       **kwargs):
+        # fitters.py:1881-1975: every pixel fitted in C on the stack in place
+        n_comp = int(n_components)
+        if n_comp < 1 or n_comp > MAX_EXP:
+            return None
+        ny, nx, n_stack = stack.shape
+        win = fit_window(fit_idx, n_stack)
+        idx = np.arange(n_stack, dtype=np.int64) if win is None else np.ascontiguousarray(win, dtype=np.int64)
+        irf = np.ascontiguousarray(irf, dtype=np.float64)
+        p0, lo, hi, unit = [np.ascontiguousarray(v, dtype=np.float64) for v in (p0, lo, hi, unit)]
+        if irf.ndim != 1 or irf.size < n_stack or any(v.shape != (3 * n_comp,) for v in (p0, lo, hi, unit)):
+            return None
+        image = self._image(stack, min_photons)
+        if image is None:
+            return None
+        flat, intensity, valid_idx = image
+        if flat.dtype == np.float64:
+            # the CPU reads the stack as float32 (fitters.py:1885)
+            flat = np.ascontiguousarray(flat, dtype=np.float32)
+        maps = dict(intensity=intensity)
+        for key in ('tau_mean_amp', 'tau_mean_int', 'chi2_r', 'calibrated_chi2_r'):
+            maps[key] = np.full((ny, nx), np.nan)
+        for i in range(n_comp):
+            for key in ('tau_center_', 'width_', 'alpha_', 'frac_'):
+                maps[key + str(i + 1)] = np.full((ny, nx), np.nan)
+        n = valid_idx.size
+        if n == 0:
+            return maps
+        pix = np.ascontiguousarray(valid_idx, dtype=np.int64)
+        out_p = np.zeros((n, 3 * n_comp))
+        cost = np.zeros(n)
+        nfev = np.zeros(n, dtype=np.int32)
+        numerator = np.zeros(n)
+        expected = np.zeros(n)
+        valid = np.zeros(n, dtype=np.uint8)
+        # SciPy's least_squares settings on the CPU path: max_nfev 500, ftol and xtol 1e-8
+        rc = self._lib.flimkit_c_dist_fit(
+            flat.ctypes.data, DTYPES[flat.dtype], n_stack, pix, n, idx, idx.size, irf, irf.size,
+            float(tcspc_res), float(rep_period_s) if rep_period_s else 0.0, n_comp,
+            0 if dist_type == 'gaussian' else 1, p0, lo, hi, unit, 500, 1e-8, 1e-8,
+            out_p, cost, nfev, numerator, expected, valid)
+        if rc != 0:
+            return None
+        sol = out_p * unit
+        tau_cs = sol[:, :n_comp]
+        ws = sol[:, n_comp:2 * n_comp]
+        amps = sol[:, 2 * n_comp:]
+        fracs = amps / np.maximum(amps.sum(axis=1), 1e-30)[:, None]
+        maps['tau_mean_amp'].flat[pix] = (fracs * tau_cs).sum(axis=1) * 1e9
+        maps['tau_mean_int'].flat[pix] = ((amps * tau_cs ** 2).sum(axis=1)
+                                          / np.maximum((amps * tau_cs).sum(axis=1), 1e-30)) * 1e9
+        maps['chi2_r'].flat[pix] = numerator / distribution_dof(idx.size, n_comp, False)
+        maps['calibrated_chi2_r'].flat[pix] = calibrated_from_terms(numerator, expected,
+                                                                    valid.astype(bool))
+        for i in range(n_comp):
+            maps['tau_center_' + str(i + 1)].flat[pix] = tau_cs[:, i] * 1e9
+            maps['width_' + str(i + 1)].flat[pix] = ws[:, i] * 1e9
+            maps['alpha_' + str(i + 1)].flat[pix] = amps[:, i]
+            maps['frac_' + str(i + 1)].flat[pix] = fracs[:, i]
+        if progress_callback is not None:
+            progress_callback(n, n)
         return maps
 
     def batch_fixed_tau(self, stack, A, taus_fixed, min_photons, correct_pileup,

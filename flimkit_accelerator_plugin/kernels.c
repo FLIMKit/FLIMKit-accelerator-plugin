@@ -41,8 +41,9 @@
 
 #include "nnls_core.h"
 #include "grid_core.h"
+#include "dist_core.h"
 
-EXPORT int flimkit_c_abi_version(void) { return 9; }
+EXPORT int flimkit_c_abi_version(void) { return 10; }
 
 static int cpu_count(void)
 {
@@ -956,4 +957,136 @@ EXPORT int flimkit_c_grid_scan_1exp(
     if (rc != 0)
         return rc;
     return g.pileup_failed == 1 ? -3 : 0;
+}
+
+/* FLIMKit's dist_reconvolution_model for scaled parameters p (centres, widths,
+ * amplitudes; times unit gives seconds and counts), bins 0..n_out-1, for tests.
+ * returns 0, -1 bad arguments */
+EXPORT int flimkit_c_dist_model(const double *p, const double *unit, int64_t n_comp,
+                                int64_t lorentz, const double *irf, int64_t n_grid, double dt,
+                                double period, double bg, int64_t n_out, double *out)
+{
+    if (n_comp < 1 || n_comp > DIST_MAX_COMP || n_out < 1 || n_out > n_grid)
+        return -1;
+    double qb[DIST_QBUF], irf_sum = 0.0;
+    double *U = (double *)malloc((size_t)(n_out * n_comp) * sizeof(double));
+    if (U == NULL)
+        return -2;
+    for (int64_t i = 0; i < n_grid; i++)
+        irf_sum += irf[i];
+    for (int64_t c = 0; c < n_comp; c++)
+        dist_component(p[c] * unit[c], p[n_comp + c] * unit[n_comp + c], lorentz, irf, n_grid,
+                       dt, period, n_out, U + c * n_out, qb);
+    for (int64_t i = 0; i < n_out; i++) {
+        double m = bg * irf_sum;
+        for (int64_t c = 0; c < n_comp; c++)
+            m += p[2 * n_comp + c] * U[c * n_out + i];
+        out[i] = m;
+    }
+    free(U);
+    return 0;
+}
+
+typedef struct {
+    dist_problem_t P;
+    const void *stack;
+    int64_t dtype;
+    int64_t n_bins;
+    const int64_t *pix;
+    const double *p0;
+    double *out_p;
+    double *out_cost;
+    int32_t *out_nfev;
+    double *numerator;
+    double *expected;
+    uint8_t *valid;
+} distfit_t;
+
+/* per thread: row, work (n_bins each), d (n_idx), U (n_comp x n_out), Fd (n_out),
+ * J (n_idx x 3 n_comp), quadrature scratch */
+static void *distfit_local(void *work)
+{
+    const distfit_t *g = (const distfit_t *)work;
+    const dist_problem_t *P = &g->P;
+    size_t n = (size_t)(2 * g->n_bins + P->n_idx + (P->n_comp + 1) * P->n_out
+                        + P->n_idx * 3 * P->n_comp + DIST_QBUF);
+    return malloc(n * sizeof(double));
+}
+
+static void distfit_chunk(void *work, void *local, int64_t lo, int64_t hi)
+{
+    distfit_t *g = (distfit_t *)work;
+    const dist_problem_t *P = &g->P;
+    int64_t np = 3 * P->n_comp;
+    double *row = (double *)local, *wk = row + g->n_bins, *d = wk + g->n_bins;
+    double *U = d + P->n_idx, *Fd = U + P->n_comp * P->n_out, *J = Fd + P->n_out;
+    double *qb = J + P->n_idx * np;
+    for (int64_t b = lo; b < hi; b++) {
+        load_row(g->stack, g->dtype, g->pix[b], g->n_bins, row);
+        for (int64_t k = 0; k < P->n_idx; k++)
+            d[k] = row[P->idx[k]];
+        double base = estimate_bg(row, g->n_bins, wk, 1) * P->irf_sum;
+        double *p = g->out_p + b * np;
+        g->out_nfev[b] = (int32_t)dist_fit_pixel(P, g->p0, d, base, p, g->out_cost + b, U, Fd,
+                                                  J, qb);
+        dist_components(P, p, U, qb);
+        dist_chi2(P, p, U, d, base, g->numerator + b, g->expected + b, g->valid + b);
+    }
+}
+
+/* Per-pixel distribution fit (fitters.py:1881-1975) from raw counts, reading
+ * the image in place. irf (n_grid) is the IRF on the pulse-period grid, dt the
+ * bin width and period the pulse period in seconds (0 for none); p0, lo, hi
+ * and unit (3 n_comp) the scaled start, bounds and scale, centres then widths
+ * then amplitudes. Writes out_p (n_pix x 3 n_comp, scaled), the deviance, the
+ * cost evaluations and the chi-square terms.
+ * returns 0, -1 bad arguments, -2 thread failure */
+EXPORT int flimkit_c_dist_fit(
+    const void *stack, int64_t dtype, int64_t n_bins, const int64_t *pix, int64_t n_pix,
+    const int64_t *idx, int64_t n_idx, const double *irf, int64_t n_grid, double dt,
+    double period, int64_t n_comp, int64_t lorentz, const double *p0, const double *lo,
+    const double *hi, const double *unit, int64_t max_nfev, double ftol, double xtol,
+    double *out_p, double *out_cost, int32_t *out_nfev,
+    double *numerator, double *expected, uint8_t *valid)
+{
+    if (dtype_ok(dtype) == 0 || n_comp < 1 || n_comp > DIST_MAX_COMP || n_idx < 1
+            || n_idx > n_bins || n_grid < n_bins || max_nfev < 1)
+        return -1;
+    int64_t top = 0;
+    for (int64_t k = 0; k < n_idx; k++) {
+        if (idx[k] < 0 || idx[k] >= n_bins)
+            return -1;
+        top = idx[k] > top ? idx[k] : top;
+    }
+    distfit_t g;
+    g.P.irf = irf;
+    g.P.n_grid = n_grid;
+    g.P.irf_sum = 0.0;
+    for (int64_t i = 0; i < n_grid; i++)
+        g.P.irf_sum += irf[i];
+    g.P.dt = dt;
+    g.P.period = period;
+    g.P.n_comp = n_comp;
+    g.P.lorentz = lorentz == 1 ? 1 : 0;
+    g.P.unit = unit;
+    g.P.lo = lo;
+    g.P.hi = hi;
+    g.P.idx = idx;
+    g.P.n_idx = n_idx;
+    g.P.n_out = top + 1;
+    g.P.max_nfev = max_nfev;
+    g.P.ftol = ftol;
+    g.P.xtol = xtol;
+    g.stack = stack;
+    g.dtype = dtype;
+    g.n_bins = n_bins;
+    g.pix = pix;
+    g.p0 = p0;
+    g.out_p = out_p;
+    g.out_cost = out_cost;
+    g.out_nfev = out_nfev;
+    g.numerator = numerator;
+    g.expected = expected;
+    g.valid = valid;
+    return parallel_for(distfit_chunk, distfit_local, &g, n_pix);
 }
