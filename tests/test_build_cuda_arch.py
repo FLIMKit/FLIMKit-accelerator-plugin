@@ -40,3 +40,27 @@ def test_nvcc_is_found_in_the_cuda_folder_when_not_on_path(monkeypatch, tmp_path
     monkeypatch.delenv('CUDA_PATH')
     monkeypatch.setattr(build, 'CUDA_DIRS', [])
     assert build.find_nvcc() is None
+
+def fakeSmi(monkeypatch, caps):
+    monkeypatch.delenv('CUDA_ARCHS', raising=False)
+    monkeypatch.setattr(shutil, 'which', lambda name: '/usr/bin/nvidia-smi' if name == 'nvidia-smi' else None)
+    monkeypatch.setattr(subprocess, 'run', lambda *a, **k: SimpleNamespace(stdout=caps, returncode=0))
+
+def test_the_nvcc_release_is_read(monkeypatch):
+    out = 'nvcc: NVIDIA (R) Cuda compiler driver\nCuda compilation tools, release 13.1, V13.1.115\n'
+    monkeypatch.setattr(subprocess, 'run', lambda *a, **k: SimpleNamespace(stdout=out, returncode=0))
+    assert build.nvcc_version('/usr/local/cuda/bin/nvcc') == (13, 1)
+
+def test_each_toolkit_has_its_oldest_card():
+    assert build.min_compute((12, 6)) == (5, 0)
+    assert build.min_compute((13, 1)) == (7, 5)
+
+def test_cards_older_than_the_toolkit_are_named_and_left_out(monkeypatch, capsys):
+    fakeSmi(monkeypatch, '6.1\n8.6\n')
+    flags = build.cuda_arch_flags((7, 5))
+    assert flags == ['-gencode=arch=compute_86,code=sm_86', '-gencode=arch=compute_86,code=compute_86']
+    assert '6.1' in capsys.readouterr().out
+
+def test_no_card_the_toolkit_supports_means_no_cuda_build(monkeypatch, capsys):
+    fakeSmi(monkeypatch, '6.1\n')
+    assert build.cuda_arch_flags((7, 5)) is None

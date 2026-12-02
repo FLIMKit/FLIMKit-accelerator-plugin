@@ -49,7 +49,7 @@ That needs a C compiler:
 - **Linux:** gcc or clang.
 - **macOS:** the Xcode command line tools.
 - **Windows:** `pip install ziglang`, which carries its own C compiler and Windows C runtime, so Visual Studio is not needed. MSVC works too. Zig's first Windows build takes a few minutes while it builds that runtime, and seconds after.
-- **CUDA, optional:** nvcc from the CUDA toolkit, 12 or 13. `build.py` looks for it on PATH, then in `CUDA_PATH`, `CUDA_HOME`, `/usr/local/cuda` and `/opt/cuda`, builds the GPU kernel when it finds it and skips it otherwise. `--no-cuda` skips it anyway. It compiles for the compute capabilities `nvidia-smi` reports for every card in the machine, or for the list in `CUDA_ARCHS` (`8.6,7.5`); without either it uses nvcc's default. CUDA 13 no longer builds for cards below compute capability 7.5. With CUDA 13.1 and gcc 15 on Linux, for cards of compute capability 7.5 and 8.6, all the CUDA tests pass.
+- **CUDA, optional:** nvcc from the CUDA toolkit (see [CUDA requirements](#cuda-requirements)). `build.py` looks for it on PATH, then in `CUDA_PATH`, `CUDA_HOME`, `/usr/local/cuda` and `/opt/cuda`, builds the GPU kernel when it finds it and skips it otherwise. `--no-cuda` skips it anyway. It compiles for the compute capabilities `nvidia-smi` reports for every card in the machine, or for the list in `CUDA_ARCHS` (`8.6,7.5`); without either it uses nvcc's default.
 
 The threads are pthreads, so there is no OpenMP flag and no Python headers are needed. `FLIMKIT_C_THREADS` caps the pool at run time.
 
@@ -58,6 +58,16 @@ Alternatively, `.github/workflows/build.yml` builds the libraries for Linux x86_
 Then tick "Load from ~/.flimkit/plugins" in `File > Preferences > Plugins` and restart. The Progress log says `using add-on fit backend 'accelerator'` on the first fit.
 
 It has to be installed as a folder, not as a wheel. Python cannot load compiled libraries from inside a zip ([zipimport](https://docs.python.org/3/library/zipimport.html)), and FLIMKit loads a folder from disk, so `ctypes` can open the library beside `__init__.py`. That also works in the compiled app, which has no `pip`.
+
+### CUDA requirements
+
+| | Built with `build.py` | Release download |
+|---|---|---|
+| CUDA toolkit | 12.0 or newer; tested with 12.1 and 13.1 | not needed |
+| NVIDIA driver | one that supports the toolkit used | 525.60 or newer on Linux, 527.41 or newer on Windows (CUDA 12) |
+| Compute capability | 5.0 or newer with CUDA 12, 7.5 or newer with CUDA 13 | 6.0 or newer: 6.0 to 9.0 compiled, newer cards through PTX |
+
+The kernels use no CUDA feature that sets a higher floor, so the limit is the toolkit's. They have been run on cards of compute capability 7.5 and 8.6. `nvidia-smi --query-gpu=name,compute_cap --format=csv` shows a card's compute capability. `build.py` reads the nvcc version, names any card in the machine that the toolkit cannot build for and leaves it on the C kernel, and skips the CUDA build when no card qualifies. A card left out by CUDA 13 can be built for with CUDA 12.
 
 ## What it covers
 
