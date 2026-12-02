@@ -16,9 +16,9 @@ except ImportError:
     get_setting = None
     register_setting = None
 
-__version__ = '0.4.0'
+__version__ = '0.5.0'
 FLIMKIT_PLUGIN_API = 1
-ABI_VERSION = 7
+ABI_VERSION = 8
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEVICE_SETTING = 'accelerator.device'
 DEVICE_LABEL = 'Accelerator add-on fits on'
@@ -39,6 +39,38 @@ def device():
         if value is not None:
             return value
     return 'auto'
+
+_f64 = np.ctypeslib.ndpointer(np.float64, flags='C_CONTIGUOUS')
+_i64p = np.ctypeslib.ndpointer(np.int64, flags='C_CONTIGUOUS')
+GRID_ARGS = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64, _i64p, ctypes.c_int64, _i64p,
+             ctypes.c_int64, _f64, ctypes.c_int64, _f64, ctypes.c_int64, _f64, _f64, _f64, _f64,
+             ctypes.c_int64, ctypes.c_double,
+             np.ctypeslib.ndpointer(np.int32, flags='C_CONTIGUOUS'), _f64, _f64, _f64, _f64, _f64,
+             np.ctypeslib.ndpointer(np.uint8, flags='C_CONTIGUOUS')]
+
+def grid_tables(basis_fit, tvb_f=None):
+    # per image, small: the scanned basis (TVB-projected when there is a TVB
+    # profile), its row norms, and its SVD kept to rounding for the kernels
+    basis = np.ascontiguousarray(basis_fit, dtype=np.float64)
+    n_idx = basis.shape[1]
+    up = np.zeros((2, n_idx))
+    tvb = np.zeros(1)
+    has_tvb = 0
+    scan = basis
+    if tvb_f is not None:
+        tvb = np.ascontiguousarray(tvb_f, dtype=np.float64)
+        U = np.column_stack([tvb, np.ones(n_idx)])
+        up = np.linalg.pinv(U)
+        scan = basis - (basis @ up.T) @ U.T
+        has_tvb = 1
+    bb = np.maximum((scan ** 2).sum(axis=1), 1e-20)
+    u, s, vt = np.linalg.svd(scan, full_matrices=False)
+    r = 1
+    if s.size > 0 and s[0] > 0.0:
+        r = max(1, int((s > s[0] * max(scan.shape) * np.finfo(float).eps).sum()))
+    return dict(vt=np.ascontiguousarray(vt[:r]), w=np.ascontiguousarray(u[:, :r] * s[:r]),
+                bb=np.ascontiguousarray(bb), basis=basis, tvb=tvb,
+                up=np.ascontiguousarray(up), has_tvb=has_tvb)
 
 def library_name():
     if sys.platform == 'win32':
@@ -80,6 +112,8 @@ def load_cuda_library(path=None):
                                               f64, i64, f64, i64, f64, i64, f64, f, f64, f64,
                                               f64, f64, u8, i64]
     lib.flimkit_cu_fixed_tau_nnls.restype = ctypes.c_int
+    lib.flimkit_cu_grid_scan_1exp.argtypes = GRID_ARGS + [i64]
+    lib.flimkit_cu_grid_scan_1exp.restype = ctypes.c_int
     return lib
 
 def load_library(path=None):
@@ -103,6 +137,8 @@ def load_library(path=None):
     lib.flimkit_c_fixed_tau_nnls.argtypes = [vp, i64, i64, i64p, i64, i64p, i64, f64, i64,
                                              f64, i64, f64, i64, f64, f, f64, f64, f64, f64, u8]
     lib.flimkit_c_fixed_tau_nnls.restype = ctypes.c_int
+    lib.flimkit_c_grid_scan_1exp.argtypes = GRID_ARGS
+    lib.flimkit_c_grid_scan_1exp.restype = ctypes.c_int
     lib.flimkit_c_fixed_tau_poisson.argtypes = [f32, i64, i64, f64, i64, i64, f,
                                                 f64, f64, f64, f64, u8]
     lib.flimkit_c_fixed_tau_poisson.restype = ctypes.c_int

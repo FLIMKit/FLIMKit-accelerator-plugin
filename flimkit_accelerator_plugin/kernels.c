@@ -3,6 +3,7 @@
  * flimkit_c_fixed_tau_nnls: exact fixed-lifetime NNLS over every column subset,
  *                      from raw counts in the image's own dtype (nnls_core.h).
  * flimkit_c_row_sums:  per-pixel photon sums, one pass.
+ * flimkit_c_grid_scan_1exp: the one-exponential lifetime grid scan (grid_core.h).
  * flimkit_c_fixed_tau_poisson: the same fixed lifetimes, amplitudes and a constant
  *                      offset by Poisson maximum likelihood (EM over the non-zero
  *                      bins), one pixel per iteration.
@@ -39,8 +40,9 @@
 #define CHUNK 256
 
 #include "nnls_core.h"
+#include "grid_core.h"
 
-EXPORT int flimkit_c_abi_version(void) { return 7; }
+EXPORT int flimkit_c_abi_version(void) { return 8; }
 
 static int cpu_count(void)
 {
@@ -787,4 +789,99 @@ EXPORT int flimkit_c_free_tau(
     g.expected = expected;
     g.valid = valid;
     return parallel_for(free_chunk, free_local_new, &g, n_pix);
+}
+
+typedef struct {
+    const void *stack;
+    int64_t dtype;
+    int64_t n_bins;
+    const int64_t *pix;
+    const int64_t *idx;
+    int64_t n_idx;
+    const double *vt;
+    int64_t r;
+    const double *w;
+    int64_t n_grid;
+    const double *bb;
+    const double *basis;
+    const double *tvb;
+    const double *up;
+    int64_t has_tvb;
+    double n_sync;
+    int32_t *best;
+    double *amp;
+    double *tvb_out;
+    double *bg;
+    double *numerator;
+    double *expected;
+    uint8_t *valid;
+    volatile int pileup_failed;
+} grid_t;
+
+static void *grid_local(void *work)
+{
+    const grid_t *g = (const grid_t *)work;
+    return malloc((size_t)(3 * g->n_bins + g->r) * sizeof(double));
+}
+
+static void grid_chunk(void *work, void *local, int64_t lo, int64_t hi)
+{
+    grid_t *g = (grid_t *)work;
+    int64_t n_bins = g->n_bins;
+    double *row = (double *)local, *scratch = row + n_bins, *y = scratch + n_bins, *z = y + n_bins;
+    for (int64_t p = lo; p < hi; p++) {
+        load_row(g->stack, g->dtype, g->pix[p], n_bins, row);
+        if (scan_pixel(row, n_bins, g->idx, g->n_idx, g->vt, g->r, g->w, g->n_grid, g->bb,
+                       g->basis, g->tvb, g->up, g->has_tvb, g->n_sync, scratch, y, z, 1,
+                       g->best + p, g->amp + p, g->tvb_out + p, g->bg + p,
+                       g->numerator + p, g->expected + p, g->valid + p) != 0)
+            g->pileup_failed = 1;
+    }
+}
+
+/* One-exponential grid scan (fitters.py:1159-1245) from raw counts, reading the
+ * image in place. vt (r x n_idx) and w (n_grid x r) are the SVD of the scanned
+ * basis (the TVB-projected one with TVB), bb its row norms; basis (n_grid x n_idx)
+ * is the windowed basis, up (2 x n_idx) pinv([tvb, 1]).
+ * returns 0, -1 bad arguments, -2 thread failure, -3 n_sync <= a pixel's photons */
+EXPORT int flimkit_c_grid_scan_1exp(
+    const void *stack, int64_t dtype, int64_t n_bins,
+    const int64_t *pix, int64_t n_pix, const int64_t *idx, int64_t n_idx,
+    const double *vt, int64_t r, const double *w, int64_t n_grid, const double *bb,
+    const double *basis, const double *tvb, const double *up, int64_t has_tvb, double n_sync,
+    int32_t *best, double *amp, double *tvb_out, double *bg,
+    double *numerator, double *expected, uint8_t *valid)
+{
+    if (dtype_ok(dtype) == 0 || n_idx < 1 || n_idx > n_bins || r < 1 || r > n_idx
+            || n_grid < 1 || n_grid > 2147483647)
+        return -1;
+    grid_t g;
+    g.stack = stack;
+    g.dtype = dtype;
+    g.n_bins = n_bins;
+    g.pix = pix;
+    g.idx = idx;
+    g.n_idx = n_idx;
+    g.vt = vt;
+    g.r = r;
+    g.w = w;
+    g.n_grid = n_grid;
+    g.bb = bb;
+    g.basis = basis;
+    g.tvb = tvb;
+    g.up = up;
+    g.has_tvb = has_tvb == 1 ? 1 : 0;
+    g.n_sync = n_sync;
+    g.best = best;
+    g.amp = amp;
+    g.tvb_out = tvb_out;
+    g.bg = bg;
+    g.numerator = numerator;
+    g.expected = expected;
+    g.valid = valid;
+    g.pileup_failed = 0;
+    int rc = parallel_for(grid_chunk, grid_local, &g, n_pix);
+    if (rc != 0)
+        return rc;
+    return g.pileup_failed == 1 ? -3 : 0;
 }

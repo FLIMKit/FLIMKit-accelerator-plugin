@@ -223,7 +223,7 @@ def test_fits_only_the_listed_rows():
 def test_old_abi_is_refused(monkeypatch):
     class Old:
         def flimkit_c_abi_version(self):
-            return 6
+            return 7
     monkeypatch.setattr(plugin.ctypes, 'CDLL', lambda path: Old())
     with pytest.raises(OSError, match='run build.py again'):
         plugin.load_library(plugin.__file__)

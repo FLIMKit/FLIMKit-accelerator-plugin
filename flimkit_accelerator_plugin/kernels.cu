@@ -28,7 +28,7 @@
 #define MAX_PP 36
 #define BLOCK 128
 
-extern "C" EXPORT int flimkit_cu_abi_version(void) { return 7; }
+extern "C" EXPORT int flimkit_cu_abi_version(void) { return 8; }
 
 extern "C" EXPORT int flimkit_cu_available(void)
 {
