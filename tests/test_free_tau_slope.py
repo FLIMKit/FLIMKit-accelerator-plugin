@@ -30,7 +30,7 @@ def cFit(d, p0):
                num=np.zeros(n), exp=np.zeros(n), valid=np.zeros(n, dtype=np.uint8))
     d = np.ascontiguousarray(d)
     rc = lib.flimkit_c_free_tau(d, np.ascontiguousarray(np.maximum(d, 0.0)), np.zeros(n), n, N, 2,
-                                irf(), np.arange(N, dtype=np.int64), N, DT, 0.0, p0, LO, HI, 200,
+                                irf(), np.arange(N, dtype=np.int64), N, DT, 0.0, np.zeros(1), 0, 0.0, p0, LO, HI, 200,
                                 1e-8, out['p'], out['cost'], out['it'], out['num'], out['exp'],
                                 out['valid'])
     assert rc == 0

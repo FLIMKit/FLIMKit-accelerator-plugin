@@ -542,6 +542,10 @@ static int cholesky_solve(double *A, double *b, int64_t n)
     return 0;
 }
 
+/* free-lifetime fits: up to six exponentials, plus a TVB scale */
+#define FREE_MAX_EXP 6
+#define FREE_MAX_P (2 * FREE_MAX_EXP + 1)
+
 typedef struct {
     const double *data;
     const double *w_data;
@@ -551,6 +555,10 @@ typedef struct {
     int64_t n_bins;
     int64_t n_fit;
     int64_t n_exp;
+    int64_t n_par;
+    int64_t top;
+    const double *tvb;
+    double n_sync_model;
     double irf_sum;
     double dt;
     double period_bins;
@@ -570,33 +578,39 @@ typedef struct {
 typedef struct {
     double *y;
     double *z;
+    double *M;
+    double *D;
     double *res;
     double *J;
-    double *w;
 } scratch_t;
 
 static void *free_local_new(void *work)
 {
     const free_t *g = (const free_t *)work;
-    int64_t np = 2 * g->n_exp;
-    size_t doubles = (size_t)(2 * g->n_exp * g->n_bins + g->n_fit * (np + 1) + g->n_bins);
+    int64_t np = g->n_par;
+    size_t doubles = (size_t)(2 * g->n_exp * g->n_bins + g->top * (np + 1) + g->n_fit * (np + 1));
     scratch_t *s = (scratch_t *)malloc(sizeof(scratch_t) + doubles * sizeof(double));
     if (s == NULL)
         return NULL;
     double *buf = (double *)(s + 1);
     s->y = buf;
     s->z = s->y + g->n_exp * g->n_bins;
-    s->J = s->z + g->n_exp * g->n_bins;
+    s->M = s->z + g->n_exp * g->n_bins;
+    s->D = s->M + g->top;
+    s->J = s->D + g->top * np;
     s->res = s->J + g->n_fit * np;
-    s->w = s->res + g->n_fit;
     return s;
 }
 
-static double evaluate(const free_t *g, scratch_t *s, const double *p,
-                       const double *d, double bg, int want_J)
+/* The model on bins 0..top-1 into s->M and, with want_J, its derivatives in
+ * the parameters into s->D (top x n_par): the exponentials convolved with the
+ * IRF, the background (bg * sum(irf), or a fitted TVB scale times the profile
+ * with no background, as FLIMKit's CPU path), then pile-up folded in when
+ * n_sync_model > 0 (models.apply_pileup, each bin depending on the bins before). */
+static void free_model(const free_t *g, scratch_t *s, const double *p, double bg, int want_J)
 {
-    int64_t n = g->n_bins, ne = g->n_exp, np = 2 * ne;
-    double drdt[MAX_EXP];
+    int64_t n = g->n_bins, ne = g->n_exp, np = g->n_par;
+    double drdt[FREE_MAX_EXP];
     for (int64_t j = 0; j < ne; j++) {
         double tau = p[j] > 1e-6 ? p[j] : 1e-6;
         double r = exp(-g->dt / tau);
@@ -604,12 +618,56 @@ static double evaluate(const free_t *g, scratch_t *s, const double *p,
         exp_conv(g->irf, n, r, s->y + j * n, s->z + j * n);
         periodic_scale(s->y + j * n, s->z + j * n, n, r, g->period_bins);
     }
-    double base = bg * g->irf_sum, cost = 0.0;
-    for (int64_t q = 0; q < g->n_fit; q++) {
-        int64_t i = g->idx[q];
+    double base = g->tvb != NULL ? 0.0 : bg * g->irf_sum;
+    for (int64_t i = 0; i < g->top; i++) {
         double m = base;
         for (int64_t j = 0; j < ne; j++)
             m += p[ne + j] * s->y[j * n + i];
+        if (g->tvb != NULL)
+            m += p[2 * ne] * g->tvb[i];
+        s->M[i] = m;
+        if (want_J == 1) {
+            double *Di = s->D + i * np;
+            for (int64_t j = 0; j < ne; j++) {
+                Di[j] = p[ne + j] * s->z[j * n + i] * drdt[j];
+                Di[ne + j] = s->y[j * n + i];
+            }
+            if (g->tvb != NULL)
+                Di[2 * ne] = g->tvb[i];
+        }
+    }
+    if (g->n_sync_model > 0.0) {
+        /* P_i = N exp(-c_i) (1 - exp(-l_i)), l = max(m, 0) / N, c_i the sum of l
+         * before i: dP_i/dm_i = exp(-c_i - l_i), dP_i/dm_k = -P_i / N for k < i */
+        double ns = g->n_sync_model, cum = 0.0, S[FREE_MAX_P];
+        for (int64_t k = 0; k < np; k++)
+            S[k] = 0.0;
+        for (int64_t i = 0; i < g->top; i++) {
+            double m = s->M[i], lam = (m > 0.0 ? m : 0.0) / ns, ec = exp(-cum);
+            double P = ns * ec * (1.0 - exp(-lam));
+            if (want_J == 1) {
+                double e = ec * exp(-lam), *Di = s->D + i * np;
+                for (int64_t k = 0; k < np; k++) {
+                    double t = m > 0.0 ? Di[k] : 0.0;
+                    Di[k] = e * t - P / ns * S[k];
+                    S[k] += t;
+                }
+            }
+            s->M[i] = P;
+            cum += lam;
+        }
+    }
+}
+
+static double evaluate(const free_t *g, scratch_t *s, const double *p,
+                       const double *d, double bg, int want_J)
+{
+    int64_t np = g->n_par;
+    free_model(g, s, p, bg, want_J);
+    double cost = 0.0;
+    for (int64_t q = 0; q < g->n_fit; q++) {
+        int64_t i = g->idx[q];
+        double m = s->M[i];
         /* Poisson maximum likelihood by Fisher scoring: weights from the current model, cost is the deviance */
         double mm = m > 1e-12 ? m : 1e-12, di = d[i];
         cost += di > 0.0 ? 2.0 * (mm - di + di * log(di / mm)) : 2.0 * mm;
@@ -618,10 +676,8 @@ static double evaluate(const free_t *g, scratch_t *s, const double *p,
             /* the deviance's exact slope times wi, as FLIMKit's nb_freetau */
             double slope = m > 1e-12 ? (di > 0.0 ? 1.0 - di / mm : 1.0) : 0.0;
             s->res[q] = slope * wi;
-            for (int64_t j = 0; j < ne; j++) {
-                s->J[q * np + j] = p[ne + j] * s->z[j * n + i] * drdt[j] / wi;
-                s->J[q * np + ne + j] = s->y[j * n + i] / wi;
-            }
+            for (int64_t k = 0; k < np; k++)
+                s->J[q * np + k] = s->D[i * np + k] / wi;
         }
     }
     return cost;
@@ -630,21 +686,12 @@ static double evaluate(const free_t *g, scratch_t *s, const double *p,
 static void chi2_terms(const free_t *g, scratch_t *s, const double *p,
                        const double *d, double bg, int64_t b)
 {
-    int64_t n = g->n_bins, ne = g->n_exp;
-    for (int64_t j = 0; j < ne; j++) {
-        double tau = p[j] > 1e-6 ? p[j] : 1e-6;
-        double r = exp(-g->dt / tau);
-        exp_conv(g->irf, n, r, s->y + j * n, s->z + j * n);
-        periodic_scale(s->y + j * n, NULL, n, r, g->period_bins);
-    }
-    double base = bg * g->irf_sum, num = 0.0, exp_sum = 0.0;
+    free_model(g, s, p, bg, 0);
+    double num = 0.0, exp_sum = 0.0;
     uint8_t ok = 1;
     for (int64_t q = 0; q < g->n_fit; q++) {
         int64_t i = g->idx[q];
-        double m = base;
-        for (int64_t j = 0; j < ne; j++)
-            m += p[ne + j] * s->y[j * n + i];
-        double dk = d[i];
+        double m = s->M[i], dk = d[i];
         if (!isfinite(dk) || dk < 0.0 || !isfinite(m) || m < 0.0)
             ok = 0;
         double r = dk - m;
@@ -660,14 +707,11 @@ static void free_chunk(void *work, void *local, int64_t lo, int64_t hi)
 {
     const free_t *g = (const free_t *)work;
     scratch_t *s = (scratch_t *)local;
-    int64_t n = g->n_bins, ne = g->n_exp, np = 2 * ne;
+    int64_t n = g->n_bins, np = g->n_par;
     for (int64_t b = lo; b < hi; b++) {
         const double *d = g->data + b * n;
-        const double *wd = g->w_data + b * n;
-        for (int64_t i = 0; i < n; i++)
-            s->w[i] = sqrt(wd[i] > 1.0 ? wd[i] : 1.0);
-        double p[MAX_P], pt[MAX_P], A[MAX_P * MAX_P], M[MAX_P * MAX_P];
-        double gr[MAX_P], step[MAX_P];
+        double p[FREE_MAX_P], pt[FREE_MAX_P], A[FREE_MAX_P * FREE_MAX_P], M[FREE_MAX_P * FREE_MAX_P];
+        double gr[FREE_MAX_P], step[FREE_MAX_P];
         memcpy(p, g->p0, sizeof(double) * (size_t)np);
         for (int64_t k = 0; k < np; k++) {
             if (p[k] < g->lo[k]) p[k] = g->lo[k];
@@ -758,8 +802,11 @@ static void free_chunk(void *work, void *local, int64_t lo, int64_t hi)
  *            model adds the decay left over from every earlier pulse, and the
  *            caller pads data, w_data and irf with zeros out to the period
  *            so n_bins covers it, with idx still inside the measured bins.
- * p0, lo, hi 2 * n_exp, lifetimes then amplitudes
- * out_p      n_pix x 2 * n_exp, float64, written
+ * tvb        the TVB profile over the measured bins when has_tvb is 1: then
+ *            the model has no constant background and a fitted TVB scale
+ * n_sync_model  pulses per pixel to fold pile-up into the model, 0 for none
+ * p0, lo, hi 2 * n_exp (+1 with TVB), lifetimes, amplitudes, the TVB scale
+ * out_p      n_pix x (2 * n_exp + has_tvb), float64, written
  * out_cost   n_pix, float64, written
  * out_iter   n_pix, int32, written, -1 when the cost is not finite
  * numerator, expected  n_pix, float64, written, FLIMKit's chi2 terms
@@ -770,14 +817,25 @@ EXPORT int flimkit_c_free_tau(
     const double *data, const double *w_data, const double *bg,
     int64_t n_pix, int64_t n_bins, int64_t n_exp,
     const double *irf, const int64_t *idx, int64_t n_fit, double dt, double period_bins,
+    const double *tvb, int64_t has_tvb, double n_sync_model,
     const double *p0, const double *lo, const double *hi,
     int64_t max_iter, double tol,
     double *out_p, double *out_cost, int32_t *out_iter,
     double *numerator, double *expected, uint8_t *valid)
 {
-    if (n_exp < 1 || n_exp > MAX_EXP || n_bins < 2 || n_fit < 1)
+    if (n_exp < 1 || n_exp > FREE_MAX_EXP || n_bins < 2 || n_fit < 1)
         return -1;
+    int64_t top = 0;
+    for (int64_t q = 0; q < n_fit; q++) {
+        if (idx[q] < 0 || idx[q] >= n_bins)
+            return -1;
+        top = idx[q] + 1 > top ? idx[q] + 1 : top;
+    }
     free_t g;
+    g.n_par = 2 * n_exp + (has_tvb == 1 ? 1 : 0);
+    g.top = top;
+    g.tvb = has_tvb == 1 ? tvb : NULL;
+    g.n_sync_model = n_sync_model;
     g.data = data;
     g.w_data = w_data;
     g.bg = bg;
