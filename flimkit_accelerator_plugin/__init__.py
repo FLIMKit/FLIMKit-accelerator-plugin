@@ -16,7 +16,7 @@ except ImportError:
     get_setting = None
     register_setting = None
 
-__version__ = '0.7.0'
+__version__ = '0.8.0'
 FLIMKIT_PLUGIN_API = 1
 ABI_VERSION = 11
 HERE = os.path.dirname(os.path.abspath(__file__))
