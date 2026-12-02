@@ -31,7 +31,7 @@
 #define MAX_PP 36
 #define BLOCK 128
 
-extern "C" EXPORT int flimkit_cu_abi_version(void) { return 8; }
+extern "C" EXPORT int flimkit_cu_abi_version(void) { return 9; }
 
 extern "C" EXPORT int flimkit_cu_available(void)
 {
@@ -966,7 +966,8 @@ static void grid_launch(void *c, cudaStream_t s, int64_t part, int64_t chunk,
         (double *)d_planes[4], (int32_t *)d_planes[5], (uint8_t *)d_planes[6], d_fail);
 }
 
-/* flimkit_c_grid_scan_1exp on the GPU, same arguments plus budget_bytes.
+/* flimkit_c_grid_scan_1exp on the GPU, same arguments plus budget_bytes; the
+ * reduced tables only (r >= 1), the direct scan stays on the CPU for now.
  * Returns 0, -1 bad arguments, -3 n_sync <= a pixel's photons, -4 any CUDA failure. */
 extern "C" EXPORT int flimkit_cu_grid_scan_1exp(
     const void *stack, int64_t dtype, int64_t n_bins,

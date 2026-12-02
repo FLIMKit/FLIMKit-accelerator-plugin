@@ -18,7 +18,7 @@ except ImportError:
 
 __version__ = '0.6.0'
 FLIMKIT_PLUGIN_API = 1
-ABI_VERSION = 8
+ABI_VERSION = 9
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEVICE_SETTING = 'accelerator.device'
 DEVICE_LABEL = 'Accelerator add-on fits on'
@@ -48,6 +48,34 @@ GRID_ARGS = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64, _i64p, ctypes.c_in
              np.ctypeslib.ndpointer(np.int32, flags='C_CONTIGUOUS'), _f64, _f64, _f64, _f64, _f64,
              np.ctypeslib.ndpointer(np.uint8, flags='C_CONTIGUOUS')]
 
+SKETCH = 64
+
+def reduced_basis(scan):
+    # right singular vectors above numpy's pinv cutoff, or None when the rank is
+    # too high for them to save work over direct dot products (a float32 basis,
+    # whose rounding is full rank in float64). A large basis is sketched first
+    # (randomised range finder, one orthogonalised power step, fixed seed): 0.02 s
+    # instead of 0.4 s for 1500 x 2000, same rank and error as the full SVD. If all
+    # 64 sketch directions are above the cutoff the rank is high, so None.
+    n_grid, n_idx = scan.shape
+    tol = max(scan.shape) * np.finfo(float).eps
+    if min(scan.shape) > 2 * SKETCH:
+        rng = np.random.default_rng(0)
+        q, _ = np.linalg.qr(scan @ rng.standard_normal((n_idx, SKETCH)))
+        z, _ = np.linalg.qr(scan.T @ q)
+        q, _ = np.linalg.qr(scan @ z)
+        _, s, vt = np.linalg.svd(q.T @ scan, full_matrices=False)
+    else:
+        _, s, vt = np.linalg.svd(scan, full_matrices=False)
+    if s.size == 0 or s[0] <= 0.0:
+        return vt[:1]
+    r = max(1, int((s > s[0] * tol).sum()))
+    if min(scan.shape) > 2 * SKETCH and r >= SKETCH:
+        return None
+    if r * (n_idx + n_grid) >= n_grid * n_idx:
+        return None
+    return vt[:r]
+
 def grid_tables(basis_fit, tvb_f=None, bb=None):
     # per image, small: the scanned basis (TVB-projected when there is a TVB
     # profile), its row norms, and its SVD kept to rounding for the kernels
@@ -65,11 +93,14 @@ def grid_tables(basis_fit, tvb_f=None, bb=None):
         has_tvb = 1
     if bb is None or tvb_f is not None:
         bb = np.maximum((scan ** 2).sum(axis=1), 1e-20)
-    u, s, vt = np.linalg.svd(scan, full_matrices=False)
-    r = 1
-    if s.size > 0 and s[0] > 0.0:
-        r = max(1, int((s > s[0] * max(scan.shape) * np.finfo(float).eps).sum()))
-    return dict(vt=np.ascontiguousarray(vt[:r]), w=np.ascontiguousarray(u[:, :r] * s[:r]),
+    vt = reduced_basis(scan)
+    if vt is None:
+        # direct: w is the scanned basis and there is no vt (r = 0)
+        vt = np.zeros((0, n_idx))
+        w = scan
+    else:
+        w = scan @ vt.T
+    return dict(vt=np.ascontiguousarray(vt), w=np.ascontiguousarray(w),
                 bb=np.ascontiguousarray(bb, dtype=np.float64), basis=basis, tvb=tvb,
                 up=np.ascontiguousarray(up), has_tvb=has_tvb)
 
@@ -177,7 +208,7 @@ class CKernels(PluginBackend):
     def _run(self, name, key, n, c_fn, cu_fn, call):
         # call(fn, a0, a1) runs one kernel on pixels a0..a1 and returns its code
         use = 'C'
-        if self._cuda is not None:
+        if cu_fn is not None:
             choice = device()
             if choice == 'gpu':
                 use = 'CUDA'
@@ -285,7 +316,10 @@ class CKernels(PluginBackend):
         head = [flat.ctypes.data, DTYPES[flat.dtype], n_bins]
         tables = [idx, idx.size, t['vt'], t['vt'].shape[0], t['w'], t['w'].shape[0], t['bb'],
                   t['basis'], t['tvb'], t['up'], t['has_tvb'], n_sync]
-        cu_fn = None if self._cuda is None else self._cuda.flimkit_cu_grid_scan_1exp
+        # the CUDA kernel takes the reduced tables only
+        cu_fn = None
+        if self._cuda is not None and t['vt'].shape[0] > 0:
+            cu_fn = self._cuda.flimkit_cu_grid_scan_1exp
 
         def call(fn, a0, a1):
             args = (head + [pix[a0:a1], a1 - a0] + tables

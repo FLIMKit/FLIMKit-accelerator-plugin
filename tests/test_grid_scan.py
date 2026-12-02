@@ -173,3 +173,48 @@ def test_old_abi_is_refused(monkeypatch):
     monkeypatch.setattr(plugin.ctypes, 'CDLL', lambda path: Old())
     with pytest.raises(OSError, match='run build.py again'):
         plugin.load_library(plugin.__file__)
+
+def test_a_large_basis_is_kept_to_rounding_by_the_fast_svd(monkeypatch):
+    t = np.arange(2000, dtype=float)
+    cen = np.logspace(np.log10(0.1), np.log10(10), 50)
+    wid = np.logspace(np.log10(0.02), np.log10(2), 30)
+    B = np.array([np.exp(-t * 0.025 / c) + 1e-3 * w * np.exp(-t * 0.025 / (c + w))
+                  for c in cen for w in wid])
+    full_svd = []
+    real_svd = np.linalg.svd
+
+    def counting_svd(a, *args, **kwargs):
+        full_svd.append(a.shape)
+        return real_svd(a, *args, **kwargs)
+    monkeypatch.setattr(plugin.np.linalg, 'svd', counting_svd)
+    tab = plugin.grid_tables(B)
+    assert max(min(shape) for shape in full_svd) <= 64   # only the 64-row sketch was decomposed
+    u, s, vt = real_svd(B, full_matrices=False)
+    r = int((s > s[0] * max(B.shape) * np.finfo(float).eps).sum())
+    full_err = np.abs((u[:, :r] * s[:r]) @ vt[:r] - B).max()
+    assert tab['vt'].shape[0] == r
+    assert np.abs(tab['w'] @ tab['vt'] - B).max() <= 2.0 * full_err
+
+def test_direct_mode_matches_cpu_scan(monkeypatch):
+    # a basis whose rank is not small is scanned directly (r = 0)
+    monkeypatch.setattr(plugin, 'reduced_basis', lambda scan: None)
+    for kw in (dict(), dict(idx=np.arange(22, 120)), dict(tvb=tvbProfile())):
+        stack = makeStack(n=120, seed=11, tvb_counts=4.0 if 'tvb' in kw else 0.0)
+        assert checkAgainstCpu(stack, **kw) == 0
+    rc, out, _, _ = runScan(makeStack(n=5, seed=12))
+    assert rc == 0
+
+def test_direct_and_reduced_choose_the_same_grid_points(monkeypatch):
+    stack = makeStack(n=300, seed=13)
+    reduced = runScan(stack)[1]
+    monkeypatch.setattr(plugin, 'reduced_basis', lambda scan: None)
+    direct = runScan(stack)[1]
+    assert np.array_equal(reduced['best'], direct['best'])
+    for key in ('amp', 'bg', 'num', 'exp'):
+        assert np.allclose(reduced[key], direct[key], rtol=1e-11, atol=1e-11), key
+
+def test_a_float32_basis_is_scanned_directly():
+    B, _ = basisGrid(n_bins=400, n_grid=300)
+    noisy = B.astype(np.float32).astype(np.float64)
+    assert plugin.reduced_basis(noisy) is None
+    assert plugin.grid_tables(noisy)['vt'].shape[0] == 0

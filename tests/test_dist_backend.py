@@ -74,9 +74,11 @@ def test_zero_amplitude_pixels_follow_the_cpu():
 def test_the_backend_handles_big_images():
     assert plugin.CKernels.dist_scan_blocked == True
 
-def test_cuda_through_the_device_setting(monkeypatch):
+def test_the_float32_basis_is_scanned_directly_on_c_even_in_gpu_mode(monkeypatch):
+    # FLIMKit's distribution basis is float32, full rank in float64, so the scan is
+    # direct, which only the C kernel does
     monkeypatch.setenv('FLIMKIT_ACCEL_DEVICE', 'gpu')
     cu = Recorder(lib, cuda=True)
     backend = Spy(lib, cu)
     assertSame(*fitBoth(makeStack([2.0], [1.0], seed=5), backend=backend))
-    assert cu.calls == ['flimkit_cu_grid_scan_1exp']
+    assert cu.calls == []

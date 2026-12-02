@@ -42,7 +42,7 @@
 #include "nnls_core.h"
 #include "grid_core.h"
 
-EXPORT int flimkit_c_abi_version(void) { return 8; }
+EXPORT int flimkit_c_abi_version(void) { return 9; }
 
 static int cpu_count(void)
 {
@@ -818,30 +818,90 @@ typedef struct {
     volatile int pileup_failed;
 } grid_t;
 
+#define TILE 32
+
+/* per pixel of a tile: row, work, y (n_bins each), z (r), then dsq, b, cost, bd, g */
+static int64_t grid_slot(const grid_t *g)
+{
+    return 3 * g->n_bins + g->r + 5;
+}
+
 static void *grid_local(void *work)
 {
     const grid_t *g = (const grid_t *)work;
-    return malloc((size_t)(3 * g->n_bins + g->r) * sizeof(double));
+    return malloc((size_t)(TILE * grid_slot(g)) * sizeof(double));
 }
 
+/* A tile of pixels is prepared, then every grid row is scanned against the
+ * whole tile, so each row is read once per tile instead of once per pixel.
+ * Each pixel still compares the rows in order with a strict <, as the CPU. */
 static void grid_chunk(void *work, void *local, int64_t lo, int64_t hi)
 {
     grid_t *g = (grid_t *)work;
-    int64_t n_bins = g->n_bins;
-    double *row = (double *)local, *scratch = row + n_bins, *y = scratch + n_bins, *z = y + n_bins;
-    for (int64_t p = lo; p < hi; p++) {
-        load_row(g->stack, g->dtype, g->pix[p], n_bins, row);
-        if (scan_pixel(row, n_bins, g->idx, g->n_idx, g->vt, g->r, g->w, g->n_grid, g->bb,
-                       g->basis, g->tvb, g->up, g->has_tvb, g->n_sync, scratch, y, z, 1,
-                       g->best + p, g->amp + p, g->tvb_out + p, g->bg + p,
-                       g->numerator + p, g->expected + p, g->valid + p) != 0)
-            g->pileup_failed = 1;
+    int64_t n_bins = g->n_bins, n_idx = g->n_idx, r = g->r, slot = grid_slot(g);
+    double *buf = (double *)local;
+    for (int64_t t0 = lo; t0 < hi; t0 += TILE) {
+        int64_t m = hi - t0 < TILE ? hi - t0 : TILE;
+        for (int64_t i = 0; i < m; i++) {
+            double *row = buf + i * slot, *wk = row + n_bins, *y = wk + n_bins, *z = y + n_bins;
+            double *tail = z + r;
+            load_row(g->stack, g->dtype, g->pix[t0 + i], n_bins, row);
+            if (prep_pixel(row, n_bins, g->idx, n_idx, g->tvb, g->up, g->has_tvb, g->n_sync,
+                           wk, y, 1, tail, tail + 1) != 0) {
+                g->pileup_failed = 1;
+                tail[0] = 0.0;
+            }
+            if (r > 0)
+                project_pixel(g->vt, r, n_idx, wk, z, 1);
+            tail[2] = INFINITY;
+            tail[3] = 0.0;
+            tail[4] = 0.0;
+        }
+        for (int64_t gi = 0; gi < g->n_grid; gi++) {
+            const double *wrow = g->w + gi * (r > 0 ? r : n_idx);
+            double bbg = g->bb[gi];
+            for (int64_t i = 0; i < m; i++) {
+                double *row = buf + i * slot, *wk = row + n_bins, *z = wk + 2 * n_bins;
+                double *tail = z + r;
+                double bd = 0.0;
+                if (r > 0) {
+                    for (int64_t j = 0; j < r; j++)
+                        bd += wrow[j] * z[j];
+                } else {
+                    /* eight partial sums so the compiler can vectorise; a different
+                     * rounding order, as numpy's BLAS has on the CPU path */
+                    double acc[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+                    int64_t k = 0;
+                    for (; k + 8 <= n_idx; k += 8)
+                        for (int u = 0; u < 8; u++)
+                            acc[u] += wrow[k + u] * wk[k + u];
+                    for (; k < n_idx; k++)
+                        acc[0] += wrow[k] * wk[k];
+                    bd = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
+                }
+                double cost = grid_cost(tail[0], bd, bbg);
+                if (cost < tail[2]) {
+                    tail[2] = cost;
+                    tail[3] = bd;
+                    tail[4] = (double)gi;
+                }
+            }
+        }
+        for (int64_t i = 0; i < m; i++) {
+            double *row = buf + i * slot, *y = row + 2 * n_bins, *tail = y + n_bins + r;
+            int64_t p = t0 + i;
+            finish_pixel(row, g->idx, n_idx, y, 1, (int64_t)tail[4], tail[3], g->bb, g->basis,
+                         g->tvb, g->up, g->has_tvb, tail[1], g->best + p, g->amp + p,
+                         g->tvb_out + p, g->bg + p, g->numerator + p, g->expected + p,
+                         g->valid + p);
+        }
     }
 }
 
 /* One-exponential grid scan (fitters.py:1159-1245) from raw counts, reading the
  * image in place. vt (r x n_idx) and w (n_grid x r) are the SVD of the scanned
- * basis (the TVB-projected one with TVB), bb its row norms; basis (n_grid x n_idx)
+ * basis (the TVB-projected one with TVB), or with r == 0 w is that basis
+ * (n_grid x n_idx) and the products are direct; bb its row norms; basis (n_grid x n_idx)
  * is the windowed basis, up (2 x n_idx) pinv([tvb, 1]).
  * returns 0, -1 bad arguments, -2 thread failure, -3 n_sync <= a pixel's photons */
 EXPORT int flimkit_c_grid_scan_1exp(
@@ -852,7 +912,7 @@ EXPORT int flimkit_c_grid_scan_1exp(
     int32_t *best, double *amp, double *tvb_out, double *bg,
     double *numerator, double *expected, uint8_t *valid)
 {
-    if (dtype_ok(dtype) == 0 || n_idx < 1 || n_idx > n_bins || r < 1 || r > n_idx
+    if (dtype_ok(dtype) == 0 || n_idx < 1 || n_idx > n_bins || r < 0 || r > n_idx
             || n_grid < 1 || n_grid > 2147483647)
         return -1;
     grid_t g;
