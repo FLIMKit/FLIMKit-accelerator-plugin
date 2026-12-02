@@ -5,6 +5,9 @@
  * outlasts the Windows display watchdog, and finished pixels drop out between
  * launches. The step sequence is the one in kernels.c, so the lifetimes match.
  *
+ * flimkit_cu_grid_scan_1exp is the one-exponential lifetime scan, sharing
+ * grid_core.h with kernels.c and the same block data path (run_blocks).
+ *
  * flimkit_cu_fixed_tau_nnls is the exact NNLS from kernels.c, sharing its
  * per-pixel code through nnls_core.h; the image crosses once, in its own dtype.
  *
@@ -735,11 +738,141 @@ __global__ void nnls_kernel(int64_t n_bins, int64_t part, int64_t st,
 
 #define CUCHECK(call) do { if ((call) != cudaSuccess) { rc = -4; goto done; } } while (0)
 
+/* One per-pixel output: where it goes on the host and how many bytes per pixel.
+ * Doubles first, then int32, then bytes, so every plane stays aligned. */
+typedef struct {
+    char *host;
+    int64_t bytes;
+} plane_t;
+
+#define MAX_PLANES 8
+
+/* Launches the fit on one staged block; d_planes[i] are the device planes in the
+ * order given, d_fail the block's failure flag. */
+typedef void (*launch_fn)(void *ctx, cudaStream_t s, int64_t part, int64_t chunk,
+                          double *d_scratch, char **d_planes, int *d_fail);
+
+/* The shared GPU data path: only the rows in pix cross to the device, once, in
+ * the image's own dtype. The host gathers each block straight into a pinned
+ * buffer, two streams overlap one block's gather and copy with the other's fit,
+ * a coalesced transpose puts each block bin-major into the scratch planes (rows
+ * first), and every output plane comes back in one pinned copy per block.
+ * Returns 0, -3 if a block reported a pile-up failure, -4 any CUDA failure. */
+static int run_blocks(const void *stack, int64_t dtype, int64_t n_bins, const int64_t *pix,
+                      int64_t n_pix, int64_t budget_bytes, int64_t scratch_doubles,
+                      const plane_t *planes, int n_planes, launch_fn launch, void *ctx)
+{
+    int rc = 0;
+    int64_t dsz = dtype == DT_F64 ? 8 : dtype == DT_U16 ? 2 : 4;
+    int64_t row_bytes = n_bins * dsz;
+    int64_t out_bytes = 0;
+    for (int i = 0; i < n_planes; i++)
+        out_bytes += planes[i].bytes;
+    int64_t per_pixel = row_bytes + scratch_doubles * 8 + out_bytes;
+    int64_t chunk = budget_bytes / (2 * per_pixel);
+    if (chunk > n_pix)
+        chunk = n_pix;
+    if (chunk > 65535LL * 32)
+        chunk = 65535LL * 32;
+    if (chunk < BLOCK)
+        chunk = n_pix < BLOCK ? n_pix : BLOCK;
+    int64_t first_of[2] = {-1, -1}, part_of[2] = {0, 0};
+    cudaStream_t stream[2] = {NULL, NULL};
+    char *h_stage[2] = {NULL, NULL}, *h_out[2] = {NULL, NULL};
+    char *d_stage[2] = {NULL, NULL}, *d_out[2] = {NULL, NULL};
+    double *d_scratch[2] = {NULL, NULL};
+    for (int s = 0; s < 2; s++) {
+        CUCHECK(cudaStreamCreate(&stream[s]));
+        CUCHECK(cudaHostAlloc((void **)&h_stage[s], (size_t)(chunk * row_bytes), cudaHostAllocDefault));
+        CUCHECK(cudaHostAlloc((void **)&h_out[s], (size_t)(8 + chunk * out_bytes), cudaHostAllocDefault));
+        CUCHECK(cudaMalloc((void **)&d_stage[s], (size_t)(chunk * row_bytes)));
+        CUCHECK(cudaMalloc((void **)&d_out[s], (size_t)(8 + chunk * out_bytes)));
+        CUCHECK(cudaMalloc((void **)&d_scratch[s], (size_t)(chunk * scratch_doubles) * sizeof(double)));
+    }
+    /* per slot: failed flag (8 bytes) | each plane, chunk pixels long */
+    for (int64_t b = 0, first = 0; first < n_pix || first_of[0] >= 0 || first_of[1] >= 0; b++) {
+        int s = (int)(b % 2);
+        if (first_of[s] >= 0) {
+            CUCHECK(cudaStreamSynchronize(stream[s]));
+            int64_t f = first_of[s], m = part_of[s];
+            char *o = h_out[s] + 8;
+            for (int i = 0; i < n_planes; i++) {
+                memcpy(planes[i].host + f * planes[i].bytes, o, (size_t)(m * planes[i].bytes));
+                o += chunk * planes[i].bytes;
+            }
+            if (*(int *)h_out[s] != 0)
+                rc = -3;
+            first_of[s] = -1;
+        }
+        if (first >= n_pix)
+            continue;
+        int64_t part = n_pix - first < chunk ? n_pix - first : chunk;
+        for (int64_t p = 0; p < part; p++)
+            memcpy(h_stage[s] + p * row_bytes, (const char *)stack + pix[first + p] * row_bytes,
+                   (size_t)row_bytes);
+        char *d_planes[MAX_PLANES];
+        char *d = d_out[s] + 8;
+        for (int i = 0; i < n_planes; i++) {
+            d_planes[i] = d;
+            d += chunk * planes[i].bytes;
+        }
+        CUCHECK(cudaMemsetAsync(d_out[s], 0, 8, stream[s]));
+        CUCHECK(cudaMemcpyAsync(d_stage[s], h_stage[s], (size_t)(part * row_bytes),
+                                cudaMemcpyHostToDevice, stream[s]));
+        dim3 tgrid((unsigned)((n_bins + 31) / 32), (unsigned)((part + 31) / 32));
+        transpose_kernel<<<tgrid, dim3(32, 8), 0, stream[s]>>>(d_stage[s], dtype, n_bins, part,
+                                                              chunk, d_scratch[s]);
+        launch(ctx, stream[s], part, chunk, d_scratch[s], d_planes, (int *)d_out[s]);
+        CUCHECK(cudaGetLastError());
+        CUCHECK(cudaMemcpyAsync(h_out[s], d_out[s], (size_t)(8 + chunk * out_bytes),
+                                cudaMemcpyDeviceToHost, stream[s]));
+        first_of[s] = first;
+        part_of[s] = part;
+        first += part;
+    }
+done:
+    for (int s = 0; s < 2; s++) {
+        if (stream[s] != NULL) {
+            cudaStreamSynchronize(stream[s]);
+            cudaStreamDestroy(stream[s]);
+        }
+        cudaFreeHost(h_stage[s]);
+        cudaFreeHost(h_out[s]);
+        cudaFree(d_stage[s]);
+        cudaFree(d_out[s]);
+        cudaFree(d_scratch[s]);
+    }
+    return rc;
+}
+
+/* copies a small per-call table to the device */
+static int upload(void **dev, const void *host, size_t bytes)
+{
+    if (cudaMalloc(dev, bytes) != cudaSuccess)
+        return -4;
+    return cudaMemcpy(*dev, host, bytes, cudaMemcpyHostToDevice) == cudaSuccess ? 0 : -4;
+}
+
+typedef struct {
+    int64_t n_bins, n_idx, n_exp, has_tvb, n_sub;
+    double n_sync;
+    const int64_t *idx;
+    const double *a, *tvb, *solvers, *gram;
+} nnls_ctx;
+
+static void nnls_launch(void *c, cudaStream_t s, int64_t part, int64_t chunk,
+                        double *d_scratch, char **d_planes, int *d_fail)
+{
+    nnls_ctx *g = (nnls_ctx *)c;
+    nnls_kernel<<<(unsigned)((part + BLOCK - 1) / BLOCK), BLOCK, 0, s>>>(
+        g->n_bins, part, chunk, g->idx, g->n_idx, g->a, g->n_exp, g->tvb, g->has_tvb,
+        g->solvers, g->n_sub, g->gram, g->n_sync, d_scratch, (double *)d_planes[0],
+        (double *)d_planes[1], (double *)d_planes[2], (double *)d_planes[3],
+        (uint8_t *)d_planes[4], d_fail);
+}
+
 /* flimkit_c_fixed_tau_nnls on the GPU, same arguments plus budget_bytes for the
- * device memory one block of pixels may use. The image crosses to the device
- * once, in its own dtype, and only the rows in pix: the host gathers each block
- * straight into a pinned buffer, and two streams overlap the copy and gather of
- * one block with the fit of the other. Only the per-pixel results come back.
+ * device memory one block of pixels may use (run_blocks has the data path).
  * Returns 0, -1 bad arguments, -3 n_sync <= a pixel's photons, -4 any CUDA failure. */
 extern "C" EXPORT int flimkit_cu_fixed_tau_nnls(
     const void *stack, int64_t dtype, int64_t n_bins,
@@ -761,104 +894,132 @@ extern "C" EXPORT int flimkit_cu_fixed_tau_nnls(
     if (n_pix < 1)
         return 0;
     int rc = 0;
-    int64_t dsz = dtype == DT_F64 ? 8 : dtype == DT_U16 ? 2 : 4;
-    int64_t row_bytes = n_bins * dsz;
-    int64_t out_bytes = n_cols * 8 + 3 * 8 + 1;
-    int64_t per_pixel = row_bytes + 3 * n_bins * 8 + out_bytes;
-    int64_t chunk = budget_bytes / (2 * per_pixel);
-    if (chunk > n_pix)
-        chunk = n_pix;
-    if (chunk < BLOCK)
-        chunk = n_pix < BLOCK ? n_pix : BLOCK;
     int64_t n_tvb = has_tvb == 1 ? n_idx : 1;
-    int64_t first_of[2] = {-1, -1}, part_of[2] = {0, 0};
-    cudaStream_t stream[2] = {NULL, NULL};
-    char *h_stage[2] = {NULL, NULL}, *h_out[2] = {NULL, NULL};
-    char *d_stage[2] = {NULL, NULL}, *d_out[2] = {NULL, NULL};
-    double *d_scratch[2] = {NULL, NULL};
-    int64_t *d_idx = NULL;
-    double *d_a = NULL, *d_tvb = NULL, *d_solvers = NULL, *d_gram = NULL;
-    size_t n_solv = (size_t)(n_sub * n_cols * n_idx);
-    CUCHECK(cudaMalloc(&d_idx, (size_t)n_idx * sizeof(int64_t)));
-    CUCHECK(cudaMalloc(&d_a, (size_t)(n_idx * n_exp) * sizeof(double)));
-    CUCHECK(cudaMalloc(&d_tvb, (size_t)n_tvb * sizeof(double)));
-    CUCHECK(cudaMalloc(&d_solvers, n_solv * sizeof(double)));
-    CUCHECK(cudaMalloc(&d_gram, (size_t)(n_cols * n_cols) * sizeof(double)));
-    CUCHECK(cudaMemcpy(d_idx, idx, (size_t)n_idx * sizeof(int64_t), cudaMemcpyHostToDevice));
-    CUCHECK(cudaMemcpy(d_a, a, (size_t)(n_idx * n_exp) * sizeof(double), cudaMemcpyHostToDevice));
-    CUCHECK(cudaMemcpy(d_tvb, tvb, (size_t)n_tvb * sizeof(double), cudaMemcpyHostToDevice));
-    CUCHECK(cudaMemcpy(d_solvers, solvers, n_solv * sizeof(double), cudaMemcpyHostToDevice));
-    CUCHECK(cudaMemcpy(d_gram, gram, (size_t)(n_cols * n_cols) * sizeof(double),
-                       cudaMemcpyHostToDevice));
-    for (int s = 0; s < 2; s++) {
-        CUCHECK(cudaStreamCreate(&stream[s]));
-        CUCHECK(cudaHostAlloc((void **)&h_stage[s], (size_t)(chunk * row_bytes), cudaHostAllocDefault));
-        CUCHECK(cudaHostAlloc((void **)&h_out[s], (size_t)(8 + chunk * out_bytes), cudaHostAllocDefault));
-        CUCHECK(cudaMalloc((void **)&d_stage[s], (size_t)(chunk * row_bytes)));
-        CUCHECK(cudaMalloc((void **)&d_out[s], (size_t)(8 + chunk * out_bytes)));
-        CUCHECK(cudaMalloc((void **)&d_scratch[s], (size_t)(chunk * 3 * n_bins) * sizeof(double)));
-    }
-    /* outputs per slot, packed in one pinned buffer so a single async copy brings
-     * them back: failed flag (8 bytes) | coeffs | bg | numerator | expected | valid */
-    for (int64_t b = 0, first = 0; first < n_pix || first_of[0] >= 0 || first_of[1] >= 0; b++) {
-        int s = (int)(b % 2);
-        if (first_of[s] >= 0) {
-            CUCHECK(cudaStreamSynchronize(stream[s]));
-            int64_t f = first_of[s], m = part_of[s];
-            char *o = h_out[s] + 8;
-            memcpy(coeffs + f * n_cols, o, (size_t)(m * n_cols) * 8);
-            memcpy(bg + f, o + chunk * n_cols * 8, (size_t)m * 8);
-            memcpy(numerator + f, o + chunk * (n_cols + 1) * 8, (size_t)m * 8);
-            memcpy(expected + f, o + chunk * (n_cols + 2) * 8, (size_t)m * 8);
-            memcpy(valid + f, o + chunk * (n_cols + 3) * 8, (size_t)m);
-            if (*(int *)h_out[s] != 0)
-                rc = -3;
-            first_of[s] = -1;
-        }
-        if (first >= n_pix)
-            continue;
-        int64_t part = n_pix - first < chunk ? n_pix - first : chunk;
-        for (int64_t p = 0; p < part; p++)
-            memcpy(h_stage[s] + p * row_bytes, (const char *)stack + pix[first + p] * row_bytes,
-                   (size_t)row_bytes);
-        char *d = d_out[s] + 8;
-        double *d_coeffs = (double *)d, *d_bg = (double *)(d + chunk * n_cols * 8);
-        double *d_num = (double *)(d + chunk * (n_cols + 1) * 8);
-        double *d_exp = (double *)(d + chunk * (n_cols + 2) * 8);
-        uint8_t *d_valid = (uint8_t *)(d + chunk * (n_cols + 3) * 8);
-        CUCHECK(cudaMemsetAsync(d_out[s], 0, 8, stream[s]));
-        CUCHECK(cudaMemcpyAsync(d_stage[s], h_stage[s], (size_t)(part * row_bytes),
-                                cudaMemcpyHostToDevice, stream[s]));
-        dim3 tgrid((unsigned)((n_bins + 31) / 32), (unsigned)((part + 31) / 32));
-        transpose_kernel<<<tgrid, dim3(32, 8), 0, stream[s]>>>(d_stage[s], dtype, n_bins, part,
-                                                              chunk, d_scratch[s]);
-        nnls_kernel<<<(unsigned)((part + BLOCK - 1) / BLOCK), BLOCK, 0, stream[s]>>>(
-            n_bins, part, chunk, d_idx, n_idx, d_a, n_exp, d_tvb, has_tvb,
-            d_solvers, n_sub, d_gram, n_sync, d_scratch[s], d_coeffs, d_bg, d_num, d_exp,
-            d_valid, (int *)d_out[s]);
-        CUCHECK(cudaGetLastError());
-        CUCHECK(cudaMemcpyAsync(h_out[s], d_out[s], (size_t)(8 + chunk * out_bytes),
-                                cudaMemcpyDeviceToHost, stream[s]));
-        first_of[s] = first;
-        part_of[s] = part;
-        first += part;
-    }
+    void *d_idx = NULL, *d_a = NULL, *d_tvb = NULL, *d_solvers = NULL, *d_gram = NULL;
+    nnls_ctx g;
+    plane_t planes[5] = {{(char *)coeffs, n_cols * 8}, {(char *)bg, 8}, {(char *)numerator, 8},
+                         {(char *)expected, 8}, {(char *)valid, 1}};
+    if ((rc = upload(&d_idx, idx, (size_t)n_idx * sizeof(int64_t))) != 0) goto done;
+    if ((rc = upload(&d_a, a, (size_t)(n_idx * n_exp) * sizeof(double))) != 0) goto done;
+    if ((rc = upload(&d_tvb, tvb, (size_t)n_tvb * sizeof(double))) != 0) goto done;
+    if ((rc = upload(&d_solvers, solvers, (size_t)(n_sub * n_cols * n_idx) * sizeof(double))) != 0) goto done;
+    if ((rc = upload(&d_gram, gram, (size_t)(n_cols * n_cols) * sizeof(double))) != 0) goto done;
+    g.n_bins = n_bins;
+    g.n_idx = n_idx;
+    g.n_exp = n_exp;
+    g.has_tvb = has_tvb;
+    g.n_sub = n_sub;
+    g.n_sync = n_sync;
+    g.idx = (const int64_t *)d_idx;
+    g.a = (const double *)d_a;
+    g.tvb = (const double *)d_tvb;
+    g.solvers = (const double *)d_solvers;
+    g.gram = (const double *)d_gram;
+    rc = run_blocks(stack, dtype, n_bins, pix, n_pix, budget_bytes, 3 * n_bins, planes, 5,
+                    nnls_launch, &g);
 done:
-    for (int s = 0; s < 2; s++) {
-        if (stream[s] != NULL) {
-            cudaStreamSynchronize(stream[s]);
-            cudaStreamDestroy(stream[s]);
-        }
-        cudaFreeHost(h_stage[s]);
-        cudaFreeHost(h_out[s]);
-        cudaFree(d_stage[s]);
-        cudaFree(d_out[s]);
-        cudaFree(d_scratch[s]);
-    }
     cudaFree(d_idx);
     cudaFree(d_a);
     cudaFree(d_tvb);
     cudaFree(d_solvers);
     cudaFree(d_gram);
+    return rc;
+}
+
+#include "grid_core.h"
+
+__global__ void grid_kernel(int64_t n_bins, int64_t part, int64_t st, const int64_t *idx,
+                            int64_t n_idx, const double *vt, int64_t r, const double *w,
+                            int64_t n_grid, const double *bb, const double *basis,
+                            const double *tvb, const double *up, int64_t has_tvb, double n_sync,
+                            double *scratch, double *amp, double *tvb_out, double *bg,
+                            double *numerator, double *expected, int32_t *best, uint8_t *valid,
+                            int *failed)
+{
+    int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= part)
+        return;
+    /* scratch planes, bin-major: row, work, y (n_bins each), then z (r) */
+    double *row = scratch + p, *work = row + n_bins * st, *y = work + n_bins * st;
+    double *z = y + n_bins * st;
+    if (scan_pixel(row, n_bins, idx, n_idx, vt, r, w, n_grid, bb, basis, tvb, up, has_tvb,
+                   n_sync, work, y, z, st, best + p, amp + p, tvb_out + p, bg + p,
+                   numerator + p, expected + p, valid + p) != 0)
+        *failed = 1;
+}
+
+typedef struct {
+    int64_t n_bins, n_idx, r, n_grid, has_tvb;
+    double n_sync;
+    const int64_t *idx;
+    const double *vt, *w, *bb, *basis, *tvb, *up;
+} grid_ctx;
+
+static void grid_launch(void *c, cudaStream_t s, int64_t part, int64_t chunk,
+                        double *d_scratch, char **d_planes, int *d_fail)
+{
+    grid_ctx *g = (grid_ctx *)c;
+    grid_kernel<<<(unsigned)((part + BLOCK - 1) / BLOCK), BLOCK, 0, s>>>(
+        g->n_bins, part, chunk, g->idx, g->n_idx, g->vt, g->r, g->w, g->n_grid, g->bb,
+        g->basis, g->tvb, g->up, g->has_tvb, g->n_sync, d_scratch, (double *)d_planes[0],
+        (double *)d_planes[1], (double *)d_planes[2], (double *)d_planes[3],
+        (double *)d_planes[4], (int32_t *)d_planes[5], (uint8_t *)d_planes[6], d_fail);
+}
+
+/* flimkit_c_grid_scan_1exp on the GPU, same arguments plus budget_bytes.
+ * Returns 0, -1 bad arguments, -3 n_sync <= a pixel's photons, -4 any CUDA failure. */
+extern "C" EXPORT int flimkit_cu_grid_scan_1exp(
+    const void *stack, int64_t dtype, int64_t n_bins,
+    const int64_t *pix, int64_t n_pix, const int64_t *idx, int64_t n_idx,
+    const double *vt, int64_t r, const double *w, int64_t n_grid, const double *bb,
+    const double *basis, const double *tvb, const double *up, int64_t has_tvb, double n_sync,
+    int32_t *best, double *amp, double *tvb_out, double *bg,
+    double *numerator, double *expected, uint8_t *valid,
+    int64_t budget_bytes)
+{
+    if (dtype_ok(dtype) == 0 || n_idx < 1 || n_idx > n_bins || r < 1 || r > n_idx
+            || n_grid < 1 || n_grid > 2147483647)
+        return -1;
+    if (n_pix < 1)
+        return 0;
+    has_tvb = has_tvb == 1 ? 1 : 0;
+    int rc = 0;
+    int64_t n_tvb = has_tvb == 1 ? n_idx : 1;
+    void *d_idx = NULL, *d_vt = NULL, *d_w = NULL, *d_bb = NULL, *d_basis = NULL;
+    void *d_tvb = NULL, *d_up = NULL;
+    grid_ctx g;
+    plane_t planes[7] = {{(char *)amp, 8}, {(char *)tvb_out, 8}, {(char *)bg, 8},
+                         {(char *)numerator, 8}, {(char *)expected, 8}, {(char *)best, 4},
+                         {(char *)valid, 1}};
+    if ((rc = upload(&d_idx, idx, (size_t)n_idx * sizeof(int64_t))) != 0) goto done;
+    if ((rc = upload(&d_vt, vt, (size_t)(r * n_idx) * sizeof(double))) != 0) goto done;
+    if ((rc = upload(&d_w, w, (size_t)(n_grid * r) * sizeof(double))) != 0) goto done;
+    if ((rc = upload(&d_bb, bb, (size_t)n_grid * sizeof(double))) != 0) goto done;
+    if ((rc = upload(&d_basis, basis, (size_t)(n_grid * n_idx) * sizeof(double))) != 0) goto done;
+    if ((rc = upload(&d_tvb, tvb, (size_t)n_tvb * sizeof(double))) != 0) goto done;
+    if ((rc = upload(&d_up, up, (size_t)(2 * n_idx) * sizeof(double))) != 0) goto done;
+    g.n_bins = n_bins;
+    g.n_idx = n_idx;
+    g.r = r;
+    g.n_grid = n_grid;
+    g.has_tvb = has_tvb;
+    g.n_sync = n_sync;
+    g.idx = (const int64_t *)d_idx;
+    g.vt = (const double *)d_vt;
+    g.w = (const double *)d_w;
+    g.bb = (const double *)d_bb;
+    g.basis = (const double *)d_basis;
+    g.tvb = (const double *)d_tvb;
+    g.up = (const double *)d_up;
+    rc = run_blocks(stack, dtype, n_bins, pix, n_pix, budget_bytes, 3 * n_bins + r, planes, 7,
+                    grid_launch, &g);
+done:
+    cudaFree(d_idx);
+    cudaFree(d_vt);
+    cudaFree(d_w);
+    cudaFree(d_bb);
+    cudaFree(d_basis);
+    cudaFree(d_tvb);
+    cudaFree(d_up);
     return rc;
 }
