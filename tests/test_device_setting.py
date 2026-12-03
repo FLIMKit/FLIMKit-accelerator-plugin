@@ -52,9 +52,27 @@ def fit(backend):
 
 @pytest.fixture
 def device(monkeypatch):
+    # the test image has 64 pixels, below Auto's real minimum, so the timing tests lower it
+    monkeypatch.setattr(plugin, 'AUTO_MIN', {k: 0 for k in plugin.AUTO_MIN})
     def set_to(value):
         monkeypatch.setenv('FLIMKIT_ACCEL_DEVICE', value)
     return set_to
+
+def test_auto_waits_for_a_batch_large_enough_to_time(device, monkeypatch, capsys):
+    device('auto')
+    monkeypatch.setattr(plugin, 'AUTO_MIN', {k: 65 for k in plugin.AUTO_MIN})
+    c = Recorder(lib)
+    cu = Recorder(lib, cuda=True)
+    backend = plugin.CKernels(c, cu)
+    fit(backend)
+    # 64 pixels: C only, nothing timed and nothing remembered
+    assert cu.calls == []
+    assert c.calls == ['flimkit_c_fixed_tau_nnls']
+    assert 'add-on Auto:' not in capsys.readouterr().out
+    monkeypatch.setattr(plugin, 'AUTO_MIN', {k: 64 for k in plugin.AUTO_MIN})
+    fit(backend)
+    assert cu.calls != []
+    assert 'add-on Auto:' in capsys.readouterr().out
 
 def test_env_variable_sets_the_device(device):
     device('cpu')

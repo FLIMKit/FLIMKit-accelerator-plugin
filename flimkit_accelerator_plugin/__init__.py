@@ -26,6 +26,8 @@ DEVICES = [('auto', 'Auto: time both, use the faster'),
            ('cpu', 'CPU (C kernels)'),
            ('gpu', 'GPU (CUDA kernels)')]
 AUTO_SAMPLE = {'nnls': 131072, 'grid': 65536, 'poisson': 65536, 'free-tau': 4096}
+# Auto decides only on a batch at least this large; a nearly empty tile would time launch overheads
+AUTO_MIN = {k: v // 8 for k, v in AUTO_SAMPLE.items()}
 
 def device():
     env = os.environ.get('FLIMKIT_ACCEL_DEVICE', '').strip().lower()
@@ -270,6 +272,9 @@ class CKernels(PluginBackend):
         # Auto: time both kernels once per fit shape on a sample of the pixels
         if key in self._faster:
             return self._faster[key]
+        if n < AUTO_MIN[name]:
+            # too few pixels to time; fit on C and decide on a later, larger batch
+            return 'C'
         m = min(n, AUTO_SAMPLE[name])
         call(cu_fn, 0, min(m, 256))
         t0 = time.perf_counter()

@@ -108,7 +108,7 @@ With FLIMKit after 0.15.1 the add-on adds **Accelerator add-on fits on** under P
 
 | Choice | What it does |
 |---|---|
-| Auto (the default) | On the first fit of each kind and shape in a session, fits a sample of the pixels (up to 131,072 for `nnls`, 65,536 for the lifetime scan and Poisson, 4,096 for free lifetime) on both kernels and uses the faster for the rest of the session. The choice and both times are printed in the log. |
+| Auto (the default) | On the first fit of each kind and shape in a session, fits a sample of the pixels (up to 131,072 for `nnls`, 65,536 for the lifetime scan and Poisson, 4,096 for free lifetime) on both kernels and uses the faster for the rest of the session. A batch of fewer than an eighth of that sample, such as a nearly empty tile, fits on C and leaves the choice to a later, larger batch. The choice and both times are printed in the log. |
 | CPU (C kernels) | Never uses the GPU. |
 | GPU (CUDA kernels) | Uses CUDA wherever there is a CUDA kernel, falling back to C if it fails. |
 
