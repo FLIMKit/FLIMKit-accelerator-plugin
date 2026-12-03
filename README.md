@@ -12,6 +12,8 @@ The one-component distribution scan (`batch_dist_scan_unimodal`) is the same sca
 
 The distribution fit with two or three components (`batch_dist_fit`) is FLIMKit's per-pixel SciPy `least_squares`, one call per pixel, in C. Each pixel's background is estimated as FLIMKit estimates it, the model is FLIMKit's `dist_reconvolution_model` (200 quadrature lifetimes per component, each convolved with the IRF in a single pass by the recurrence for a circularly convolved exponential), and the fit is a bounded Levenberg-Marquardt on the same Poisson deviance, from the same start and within the same bounds. The model agrees with FLIMKit's to 10⁻¹⁰. As with any two local fits, the add-on and SciPy can stop at different points where the cost is flat, so they are compared by the deviance they reach: on synthetic images, two separate components reach SciPy's deviance to 3×10⁻⁸ and its mean lifetimes to 10⁻⁴, and with three components or an absent one the add-on is lower on most pixels and at most 0.06 above on the rest, a small fraction of the change of 1 that marks one standard error. On six images of the low-count distribution set (two Gaussian components, 16×16 pixels, 2000 bins, a 50 ns pulse period, 10⁴ and 10⁵ photons per pixel) the median centres matched SciPy's to 0.002 ns and the truth to within 0.06 ns, the deviance was at most 0.14 above SciPy's on 2 of 1,536 pixels, and a fit took 0.65–2.0 s on the Mac against 18–24 s for SciPy. At 128 bins two components took 0.55 ms a pixel against 28 ms, and three took 4.2 ms against 700 ms. It needs FLIMKit's `batch_dist_fit` hook and has no CUDA version yet.
 
+The summed fit's differential evolution (`summed_de_cost`) scores each generation's whole population in one call. FLIMKit's DE calls its cost once per candidate, about 29,000 times in a three-exponential fit, and that is nearly all of a summed fit's time: the LM polish after it takes about a hundredth of a second. The C cost is FLIMKit's reconvolution model and its Poisson deviance or χ², with the IRF tail, shift and Gaussian broadening, a free or fixed background, a time-varying background, pile-up in the model and the pulse period, and it agrees with FLIMKit's cost to 10⁻¹⁰. SciPy's DE follows the same path when handed the population at once (`vectorized=True`) as it does one candidate at a time, so the two fits differ only where rounding changes a comparison between two candidates. On the 30 files of the synthetic validation set (one to three exponentials, 2000 bins, 10⁶ photons) every lifetime was the same to four decimals, the largest difference 9×10⁻⁶ ns, and the summed fits took 2.7 s against 56.3 s: 0.03 s against 1.5 s for one exponential and 0.15 s against 2.1 s for three. The bootstrap refits each go the same way. It needs FLIMKit's `summed_de_cost` hook; the tail-only and distribution summed fits are left to FLIMKit.
+
 It also runs FLIMKit's Poisson fixed-lifetime fit, FLIMKit's default estimator: amplitudes and a constant offset by maximum likelihood, EM over the non-zero bins, one pixel per loop iteration. FLIMKit asks the backend first and uses its own numba fit when the backend declines, which it does for more than three components. On a tissue tile (201,913 pixels, 528 bins, three components) the C kernel took 0.70 s on the Mac against 1.37 s for FLIMKit's numba fit, and the maps agree to 10⁻¹¹ relative. `kernels.cu` has the same kernel for an NVIDIA card. On the Linux machine it builds without warnings and agrees with the C kernel to 10⁻¹⁵ of the photon count, but it is slower: 1.21 s against 0.30 s for 200,000 pixels at 13 photons each, and 0.99 s against 0.14 s for 100,000 pixels at 300 photons each (synthetic data, three components, 528 bins).
 
 The threads are pthreads, or `CreateThread` on Windows, and not OpenMP. PyTorch carries its own OpenMP runtime, and a second one in the same process aborts it: an OpenMP build of this kernel stopped with `OMP: Error #15` whichever order the two were loaded in, on macOS with Homebrew's libomp. That is an abort, not an exception, so nothing can catch it and FLIMKit closes with it. Dropping OpenMP costs about 8 per cent on this kernel, 33.8 ms against 31.3 ms for 262,144 pixels at 256 bins on the Mac, and the fitted amplitudes are bit-identical. One thread takes 162.1 ms on the same data.
@@ -22,7 +24,7 @@ Requires a FLIMKit with the `@fit_backend` hook.
 
 | File | What it does |
 |---|---|
-| `flimkit_accelerator_plugin/kernels.c` | The C kernels: exact `nnls` and Poisson fixed lifetime, the one-component lifetime and distribution scans, the two- and three-component distribution fit, and free lifetime |
+| `flimkit_accelerator_plugin/kernels.c` | The C kernels: exact `nnls` and Poisson fixed lifetime, the one-component lifetime and distribution scans, the two- and three-component distribution fit, free lifetime, and the summed fit's DE cost |
 | `flimkit_accelerator_plugin/nnls_core.h` | The per-pixel `nnls` code (background, pile-up, subset projection, χ²) shared by the C and CUDA kernels |
 | `flimkit_accelerator_plugin/dist_core.h` | The per-pixel distribution model and fit for two and three components |
 | `flimkit_accelerator_plugin/grid_core.h` | The per-pixel one-component scan, shared the same way |
@@ -82,7 +84,9 @@ The kernels use no CUDA feature that sets a higher floor, so the limit is the to
 
 **Distribution, two and three components** (`batch_dist_fit`), Gaussian or Lorentzian, with or without a fit window and a pulse period. FLIMKit's CPU path for these fits has no time-varying background.
 
-Fits of more than three distribution components and the summed DE fit are left to FLIMKit.
+**Summed fit, differential evolution** (`summed_de_cost`), one to six exponentials, Poisson or χ², with any of FLIMKit's reconvolution options. The tail-only and distribution summed fits, `lm_multistart`, and the LM polish stay in FLIMKit.
+
+Fits of more than three distribution components are left to FLIMKit.
 
 | Fit | Where it runs | µs/px, 16,384 px at 256 bins, the Mac |
 |---|---|---|
@@ -94,7 +98,7 @@ More kernels are added the same way: write the C, add a method on `CKernels` wit
 
 To compare it against the built-in backends without uninstalling it, set `FLIMKIT_FIT_BACKEND` to `cuda`, `mlx`, `cpu` or `accelerator`.
 
-The add-on's version is `__version__` in `__init__.py`, and it shows in the Progress log when the backend is picked, so a user can say which build they have without unzipping anything. Separately, `__init__.py` checks the library's ABI version and refuses one built by an older copy of `build.py`, so rerun `python build.py --install` after pulling. The ABI is 11 as of the free-lifetime fit's preparation in C, so a build from before it is refused and FLIMKit fits on its own.
+The add-on's version is `__version__` in `__init__.py`, and it shows in the Progress log when the backend is picked, so a user can say which build they have without unzipping anything. Separately, `__init__.py` checks the library's ABI version and refuses one built by an older copy of `build.py`, so rerun `python build.py --install` after pulling. The ABI is 12 as of the summed fit's DE cost, so a build from before it is refused and FLIMKit fits on its own.
 
 Threads take 256-pixel chunks from a shared counter rather than one block each, because slow pixels cluster in real images.
 

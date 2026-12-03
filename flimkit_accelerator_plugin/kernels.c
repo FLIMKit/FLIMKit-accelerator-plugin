@@ -43,7 +43,7 @@
 #include "grid_core.h"
 #include "dist_core.h"
 
-EXPORT int flimkit_c_abi_version(void) { return 11; }
+EXPORT int flimkit_c_abi_version(void) { return 12; }
 
 static int cpu_count(void)
 {
@@ -1348,4 +1348,241 @@ EXPORT int flimkit_c_free_tau_prep(const void *stack, int64_t dtype, int64_t n_b
     if (rc != 0)
         return rc;
     return g.pileup_failed == 1 ? -3 : 0;
+}
+
+/* ---- summed fit: the DE cost of FLIMKit's reconvolution model, one candidate per item ---- */
+
+#define SDE_MAX_EXP 6
+
+typedef struct {
+    const double *X; /* S x n_par, lifetimes as log10 seconds */
+    int64_t n_par, n_exp;
+    const double *decay, *prompt, *tvb, *weights;
+    const int64_t *idx;
+    int64_t n_fit, n_bins, n_grid, top, peak;
+    double dt, period, bg_fixed, n_sync;
+    int64_t has_tail, fit_bg, fit_sigma, fit_tvb, chi2, w_len;
+    double *out;
+} sde_t;
+
+typedef struct {
+    double *aug, *irf, *M, *tmp, *w;
+} sde_scratch_t;
+
+static void *sde_local(void *work)
+{
+    const sde_t *g = (const sde_t *)work;
+    int64_t nb = g->n_bins, ng = g->n_grid;
+    sde_scratch_t *s = (sde_scratch_t *)calloc(1, sizeof(sde_scratch_t)
+                                                     + sizeof(double) * (size_t)(3 * nb + ng + g->w_len));
+    if (s == NULL)
+        return NULL;
+    s->aug = (double *)(s + 1);
+    s->tmp = s->aug + nb;
+    s->M = s->tmp + nb;
+    s->irf = s->M + nb;
+    s->w = s->irf + ng;
+    return s;
+}
+
+/* scipy.ndimage.gaussian_filter1d(x, sigma), truncate 4, mode 'reflect'; s->w holds
+ * the widest sigma in the population */
+static void sde_gauss(sde_scratch_t *s, const double *x, double *y, int64_t n, double sigma)
+{
+    int64_t r = (int64_t)(4.0 * sigma + 0.5);
+    double sum = 0.0, *w = s->w;
+    for (int64_t k = -r; k <= r; k++) {
+        w[k + r] = exp(-0.5 / (sigma * sigma) * (double)(k * k));
+        sum += w[k + r];
+    }
+    for (int64_t k = 0; k <= 2 * r; k++)
+        w[k] /= sum;
+    for (int64_t i = 0; i < n; i++) {
+        double acc = 0.0;
+        for (int64_t k = -r; k <= r; k++) {
+            int64_t j = (i + k) % (2 * n);
+            if (j < 0)
+                j += 2 * n;
+            if (j >= n)
+                j = 2 * n - 1 - j;
+            acc += w[k + r] * x[j];
+        }
+        y[i] = acc;
+    }
+}
+
+static double sde_one(const sde_t *g, sde_scratch_t *s, const double *p)
+{
+    int64_t ne = g->n_exp, nb = g->n_bins, ng = g->n_grid;
+    double tau[SDE_MAX_EXP], amp[SDE_MAX_EXP];
+    for (int64_t j = 0; j < ne; j++) {
+        double t = pow(10.0, p[j]);
+        tau[j] = t > 1e-14 ? t : 1e-14;
+        amp[j] = p[ne + j];
+    }
+    /* FLIMKit orders the components longest first; the order only changes rounding */
+    for (int64_t a = 1; a < ne; a++)
+        for (int64_t b = a; b > 0 && tau[b] > tau[b - 1]; b--) {
+            double t = tau[b]; tau[b] = tau[b - 1]; tau[b - 1] = t;
+            t = amp[b]; amp[b] = amp[b - 1]; amp[b - 1] = t;
+        }
+    int64_t k = 2 * ne;
+    double shift = p[k++];
+    double sigma = g->fit_sigma == 1 ? p[k++] : 0.0;
+    double bg = g->fit_bg == 1 ? p[k++] : g->bg_fixed;
+    double tvb_scale = g->fit_tvb == 1 ? p[k++] : 0.0;
+    double tail_amp = 0.0, tail_tau = 1.0;
+    if (g->has_tail == 1) {
+        tail_amp = p[k];
+        tail_tau = p[k + 1];
+    }
+    /* build_full_irf: tail, normalise, linear shift, optional broadening */
+    double tt = tail_tau > 0.1 ? tail_tau : 0.1, sum = 0.0;
+    for (int64_t i = 0; i < nb; i++) {
+        double v = g->prompt[i] + (i >= g->peak ? tail_amp * exp(-(double)(i - g->peak) / tt) : 0.0);
+        s->aug[i] = v;
+        sum += v;
+    }
+    if (sum > 0.0)
+        for (int64_t i = 0; i < nb; i++)
+            s->aug[i] /= sum;
+    double *irf = s->irf;
+    for (int64_t i = 0; i < nb; i++) {
+        double x = (double)i - shift;
+        if (x < 0.0 || x > (double)(nb - 1))
+            irf[i] = 0.0;
+        else {
+            int64_t j = (int64_t)floor(x);
+            if (j >= nb - 1)
+                irf[i] = s->aug[nb - 1];
+            else
+                irf[i] = (s->aug[j + 1] - s->aug[j]) * (x - (double)j) + s->aug[j];
+        }
+    }
+    if (sigma > 0.05) {
+        sde_gauss(s, irf, s->tmp, nb, sigma);
+        double s2 = 0.0;
+        for (int64_t i = 0; i < nb; i++)
+            s2 += s->tmp[i];
+        for (int64_t i = 0; i < nb; i++)
+            irf[i] = s2 > 0.0 ? s->tmp[i] / s2 : s->tmp[i];
+    }
+    for (int64_t i = nb; i < ng; i++)
+        irf[i] = 0.0;
+    /* circular convolution of each exponential with the IRF over the period grid, in O(n) */
+    double irf_sum = 0.0;
+    for (int64_t i = 0; i < ng; i++)
+        irf_sum += irf[i];
+    int64_t top = g->top;
+    for (int64_t i = 0; i < top; i++)
+        s->M[i] = bg * irf_sum;
+    for (int64_t j = 0; j < ne; j++) {
+        double tj = tau[j] > 1e-15 ? tau[j] : 1e-15;
+        double r = exp(-g->dt / tj), rn = pow(r, (double)ng);
+        double gain = g->period > 0.0 ? 1.0 / -expm1(-g->period / tj) : 1.0;
+        double y = irf[0], rk = 1.0;
+        for (int64_t q = 1; q < ng; q++) {
+            rk *= r;
+            y += rk * irf[ng - q];
+        }
+        double c = amp[j] * gain;
+        s->M[0] += c * y;
+        for (int64_t i = 1; i < top; i++) {
+            y = r * y + (1.0 - rn) * irf[i];
+            s->M[i] += c * y;
+        }
+    }
+    if (g->tvb != NULL)
+        for (int64_t i = 0; i < top; i++)
+            s->M[i] += tvb_scale * g->tvb[i];
+    if (g->n_sync > 0.0) {
+        double ns = g->n_sync, cum = 0.0;
+        for (int64_t i = 0; i < top; i++) {
+            double lam = (s->M[i] > 0.0 ? s->M[i] : 0.0) / ns;
+            s->M[i] = ns * exp(-cum) * (1.0 - exp(-lam));
+            cum += lam;
+        }
+    }
+    double cost = 0.0;
+    for (int64_t q = 0; q < g->n_fit; q++) {
+        int64_t i = g->idx[q];
+        double n = g->decay[i];
+        if (g->chi2 == 1) {
+            double e = (s->M[i] - n) / g->weights[q];
+            cost += e * e;
+        } else {
+            double m = s->M[i] > 1e-10 ? s->M[i] : 1e-10, dev = m - n;
+            if (n > 0.0)
+                dev += n * log(n / m);
+            cost += dev;
+        }
+    }
+    return g->chi2 == 1 ? cost : 2.0 * cost;
+}
+
+static void sde_chunk(void *work, void *local, int64_t lo, int64_t hi)
+{
+    const sde_t *g = (const sde_t *)work;
+    for (int64_t c = lo; c < hi; c++)
+        g->out[c] = sde_one(g, (sde_scratch_t *)local, g->X + c * g->n_par);
+}
+
+EXPORT int flimkit_c_summed_cost(const double *X, int64_t S, int64_t n_par, int64_t n_exp,
+                                 const double *decay, const double *prompt, int64_t n_bins,
+                                 int64_t n_grid, const int64_t *idx, int64_t n_fit, double dt,
+                                 double period, double bg_fixed, int64_t has_tail, int64_t fit_bg,
+                                 int64_t fit_sigma, const double *tvb, int64_t fit_tvb,
+                                 double n_sync, int64_t chi2, const double *weights, double *out)
+{
+    if (n_exp < 1 || n_exp > SDE_MAX_EXP || n_bins < 2 || n_grid < n_bins || n_fit < 1)
+        return -1;
+    sde_t g;
+    g.X = X;
+    g.n_par = n_par;
+    g.n_exp = n_exp;
+    g.decay = decay;
+    g.prompt = prompt;
+    g.tvb = tvb;
+    g.weights = weights;
+    g.idx = idx;
+    g.n_fit = n_fit;
+    g.n_bins = n_bins;
+    g.n_grid = n_grid;
+    g.top = 0;
+    for (int64_t q = 0; q < n_fit; q++) {
+        if (idx[q] < 0 || idx[q] >= n_bins)
+            return -1;
+        if (idx[q] + 1 > g.top)
+            g.top = idx[q] + 1;
+    }
+    g.peak = 0;
+    for (int64_t i = 1; i < n_bins; i++)
+        if (prompt[i] > prompt[g.peak])
+            g.peak = i;
+    g.dt = dt;
+    g.period = period;
+    g.bg_fixed = bg_fixed;
+    g.n_sync = n_sync;
+    g.has_tail = has_tail;
+    g.fit_bg = fit_bg;
+    g.fit_sigma = fit_sigma;
+    g.fit_tvb = fit_tvb;
+    g.chi2 = chi2;
+    g.out = out;
+    g.w_len = 1;
+    if (fit_sigma == 1)
+        for (int64_t c = 0; c < S; c++) {
+            double sg = X[c * n_par + 2 * n_exp + 1];
+            if ((sg >= 0.0 && sg < 1e6) == 0) {
+                if (sg < 0.0)
+                    continue;
+                return -1;
+            }
+            int64_t w = 2 * (int64_t)(4.0 * sg + 0.5) + 1;
+            if (w > g.w_len)
+                g.w_len = w;
+        }
+    /* one candidate is microseconds of work, so a thread takes several */
+    return parallel_for_chunked(sde_chunk, sde_local, &g, S, S / (4 * (int64_t)flimkit_c_threads()) > 4
+                                ? S / (4 * (int64_t)flimkit_c_threads()) : 4);
 }

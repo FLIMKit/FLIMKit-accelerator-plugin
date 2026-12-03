@@ -16,9 +16,9 @@ except ImportError:
     get_setting = None
     register_setting = None
 
-__version__ = '0.8.0'
+__version__ = '0.9.0'
 FLIMKIT_PLUGIN_API = 1
-ABI_VERSION = 11
+ABI_VERSION = 12
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEVICE_SETTING = 'accelerator.device'
 DEVICE_LABEL = 'Accelerator add-on fits on'
@@ -197,6 +197,9 @@ def load_library(path=None):
                                        i64, f64, f64, f64, f64, i64, f, f, f64, f64, i32p,
                                        f64, f64, u8]
     lib.flimkit_c_dist_fit.restype = ctypes.c_int
+    lib.flimkit_c_summed_cost.argtypes = [f64, i64, i64, i64, f64, f64, i64, i64, i64p, i64, f, f, f,
+                                          i64, i64, i64, vp, i64, f, i64, vp, f64]
+    lib.flimkit_c_summed_cost.restype = ctypes.c_int
     return lib
 
 MAX_EXP = 3
@@ -425,6 +428,52 @@ class CKernels(PluginBackend):
         if progress_callback is not None:
             progress_callback(valid_idx.size, valid_idx.size)
         return maps
+
+    def summed_de_cost(self, decay, irf_prompt, fit_idx, tcspc_res, n_bins, n_exp, bg_fixed,
+                       has_tail, fit_bg, fit_sigma, cost_function='poisson', weights=None,
+                       tvb_profile=None, fit_tvb=False, n_sync=None, rep_period_s=None, **kwargs):
+        # models.py _DECostPoissonLogTau / _DECostLogTau for a whole DE population at once
+        from flimkit.FLIM.models import period_grid_bins
+        if n_exp < 1 or n_exp > FREE_MAX_EXP or cost_function not in ('poisson', 'chi2'):
+            return None
+        try:
+            n_grid = period_grid_bins(rep_period_s, tcspc_res, n_bins)
+        except ValueError:
+            return None
+        decay = np.ascontiguousarray(decay, dtype=np.float64)
+        prompt = np.ascontiguousarray(irf_prompt, dtype=np.float64)
+        idx = np.ascontiguousarray(fit_idx, dtype=np.int64)
+        if decay.shape != (n_bins,) or prompt.shape != (n_bins,) or idx.size == 0:
+            return None
+        tvb = None
+        if tvb_profile is not None:
+            tvb = np.ascontiguousarray(tvb_profile, dtype=np.float64)
+            if tvb.shape != (n_bins,):
+                return None
+        w = None
+        if cost_function == 'chi2':
+            w = np.ascontiguousarray(weights, dtype=np.float64)
+            if w.shape != idx.shape:
+                return None
+        n_par = 2 * n_exp + 1 + int(fit_sigma) + int(fit_bg) + int(fit_tvb) + 2 * int(has_tail)
+        period = float(rep_period_s) if rep_period_s else 0.0
+        lib = self._lib
+
+        def cost(X):
+            X = np.asarray(X, dtype=np.float64)
+            one = X.ndim == 1
+            P = np.ascontiguousarray(X.reshape(n_par, -1).T)
+            out = np.empty(P.shape[0])
+            rc = lib.flimkit_c_summed_cost(
+                P, P.shape[0], n_par, n_exp, decay, prompt, n_bins, n_grid, idx, idx.size,
+                float(tcspc_res), period, float(bg_fixed), int(has_tail), int(fit_bg),
+                int(fit_sigma), None if tvb is None else tvb.ctypes.data, int(fit_tvb),
+                float(n_sync) if n_sync else 0.0, int(cost_function == 'chi2'),
+                None if w is None else w.ctypes.data, out)
+            if rc != 0:
+                raise RuntimeError('the add-on summed cost failed (' + str(rc) + ')')
+            return out[0] if one == True else out
+        return cost
 
     def batch_dist_fit(self, stack, irf, tcspc_res, n_bins, n_components, dist_type, p0, lo, hi,
                        unit, min_photons, progress_callback=None, fit_idx=None, rep_period_s=None,
