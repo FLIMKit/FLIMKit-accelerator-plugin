@@ -1,12 +1,18 @@
 # flimkit-accelerator-plugin
 
-A [FLIMKit](https://github.com/FLIMKit/FLIMKit) fit backend written in C and loaded with `ctypes`, registered through the `@fit_backend` add-on hook. There is a CUDA build of the free-lifetime kernel as well, used when nvcc was on PATH at build time and a card is present.
+A [FLIMKit](https://github.com/FLIMKit/FLIMKit) fit backend written in C and loaded with `ctypes`, registered through the `@fit_backend` add-on hook. A CUDA build of the kernels is used as well when `build.py` found nvcc and a card is present.
 
-It runs fixed-lifetime per-pixel fits: background subtraction, projection onto the fixed-lifetime basis, clamped amplitudes and the χ² terms, one pixel per loop iteration, on every core. Clamping a projection is only NNLS when there is one component, so the projection runs for one-component fits and declines the rest, which FLIMKit then solves exactly. With two components the clamped projection disagreed with FLIMKit's CPU path on 43 % of the pixels of a 512×512 pigskin tissue image, by up to 22.8 against a median amplitude of 2.6. One-component maps match FLIMKit's CPU path to rounding (about 1e-15 relative). On a synthetic 512×512×256 stack with 4 threads it took 1–3 s against 50–56 s for FLIMKit's CPU path (19–51× across runs on a shared machine). It has not been compared against FLIMKit's GPU backends yet.
+Timings below come from two machines: a Mac with an Apple M4 ("the Mac"), and a Linux machine with an NVIDIA GPU ("the Linux machine"), with CUDA 12.1 when the timings were taken.
 
-It also runs FLIMKit's Poisson fixed-lifetime fit, which is FLIMKit's default estimator now: amplitudes and a constant offset by maximum likelihood, EM over the non-zero bins, one pixel per loop iteration. FLIMKit asks the backend first and uses its own numba fit when the backend declines, which it does for more than three components. On a tissue tile (201,913 pixels, 528 bins, three components) on a 10-core Mac the C kernel took 0.70 s against 1.37 s for FLIMKit's numba fit, and the maps agree to 1e-11 relative. `kernels.cu` has the same kernel for an NVIDIA card. On an RTX A5000 with CUDA 12.1 it builds without warnings and agrees with the C kernel to 1e-15 of the photon count, but it is slower: 1.21 s against 0.30 s for 200,000 pixels at 13 photons each, and 0.99 s against 0.14 s for 100,000 pixels at 300 photons each (synthetic data, three components, 528 bins). The C figures are on 48 threads of a Threadripper PRO 7965WX. 
+It runs FLIMKit's fixed-lifetime `nnls` fit exactly, for one to three components, with or without a fit window, a time-varying background and Coates pile-up correction. For each pixel it estimates the background, corrects for pile-up, projects onto every subset of the basis columns and keeps the best non-negative one, which is FLIMKit's own `pick_nnls` and gives the true NNLS solution. All of that runs in C, reading the image in place in its own dtype (uint16, uint32, float32 or float64), so the image is never copied in Python. The maps match FLIMKit's CPU path (scipy `nnls` per pixel) to 10⁻⁹ relative or less: on the pigskin image (1024×1024 pixels, 1024 bins) to 2×10⁻¹⁴ ns in the mean lifetimes, on 54 tiles sampled from seven PicoQuant collections to 8×10⁻¹⁰, and on 400 low-count datasets to 4×10⁻¹¹. On the pigskin image a fit took 2.0–3.2 s on the Mac against 47–72 s on FLIMKit's CPU path and 13–25 s with MLX, and 0.37–1.0 s on the Linux machine against 44–64 s on the CPU and 2.3–28 s with torch on its GPU. `kernels.cu` has the same fit for an NVIDIA card, sharing the per-pixel code in `nnls_core.h`; on the Linux machine it took 0.76 s against 0.32 s for C with the background median, and 1.27 s against 2.0 s with a time-varying background. Which one runs is a setting, Auto by default (see [Choosing CPU or GPU](#choosing-cpu-or-gpu)).
 
-The threads are pthreads, or `CreateThread` on Windows, and not OpenMP. PyTorch carries its own OpenMP runtime, and a second one in the same process aborts it: an OpenMP build of this kernel died with `OMP: Error #15` whichever order the two were loaded in, measured on macOS with Homebrew's libomp. That is an abort, not an exception, so nothing can catch it and the FLIMKit window goes with it. Dropping OpenMP costs about 8 per cent on this kernel, 33.8 ms against 31.3 ms for 262,144 pixels at 256 bins on a 10-core M4, and the fitted amplitudes are bit-identical. `FLIMKIT_C_THREADS` caps the pool, and one thread takes 162.1 ms on the same data.
+It also runs FLIMKit's one-component per-pixel fit, which FLIMKit does as a scan over 1,600 lifetimes: for each pixel the background, pile-up correction, fit window and time-varying background as above, then the lifetime whose basis row fits best, its amplitude, and χ². The 1,600 dot products per pixel go through an SVD of the basis rows kept to rounding (28 to 31 components on real data), so each pixel does about a twentieth of the work against tables that stay in cache, with the same result: on the pigskin image the chosen lifetime matched FLIMKit's CPU scan on all 946,064 fitted pixels, and on 54 sampled PicoQuant tiles on every pixel, with the other maps within 4×10⁻¹³ relative. On the pigskin image it took 4.1–4.9 s on the Mac against 42–53 s for FLIMKit's CPU and 10–22 s for MLX, and 2.4–2.7 s on the Linux machine against 62–87 s for the CPU and 6.6–21 s for torch on its GPU, where CUDA took 2.5–3.2 s and Auto chose C. MLX and torch work in float32 and chose a different lifetime from the CPU on about 92,000 of those pixels.
+
+The one-component distribution scan (`batch_dist_scan_unimodal`) is the same scan over (centre, width) pairs, Gaussian or Lorentzian, without pile-up correction. FLIMKit builds that basis in float32, whose rounding is full rank in float64, so it is scanned directly rather than through the SVD: 32 pixels against each basis row at a time, with eight partial sums. On 65,134 pigskin pixels it took 3.1 s on the Mac against 46.4 s for FLIMKit's CPU and 3.0 s for MLX, and chose the CPU's centre and width on every pixel, as it did on all 108 runs of the low-count distribution set (27,648 pixels). FLIMKit keeps images over 1 GB on the CPU for this scan unless the backend says it splits the work into blocks, which this one does (`dist_scan_blocked`). The direct scan has no CUDA version yet.
+
+It also runs FLIMKit's Poisson fixed-lifetime fit, FLIMKit's default estimator: amplitudes and a constant offset by maximum likelihood, EM over the non-zero bins, one pixel per loop iteration. FLIMKit asks the backend first and uses its own numba fit when the backend declines, which it does for more than three components. On a tissue tile (201,913 pixels, 528 bins, three components) the C kernel took 0.70 s on the Mac against 1.37 s for FLIMKit's numba fit, and the maps agree to 10⁻¹¹ relative. `kernels.cu` has the same kernel for an NVIDIA card. On the Linux machine it builds without warnings and agrees with the C kernel to 10⁻¹⁵ of the photon count, but it is slower: 1.21 s against 0.30 s for 200,000 pixels at 13 photons each, and 0.99 s against 0.14 s for 100,000 pixels at 300 photons each (synthetic data, three components, 528 bins).
+
+The threads are pthreads, or `CreateThread` on Windows, and not OpenMP. PyTorch carries its own OpenMP runtime, and a second one in the same process aborts it: an OpenMP build of this kernel stopped with `OMP: Error #15` whichever order the two were loaded in, on macOS with Homebrew's libomp. That is an abort, not an exception, so nothing can catch it and FLIMKit closes with it. Dropping OpenMP costs about 8 per cent on this kernel, 33.8 ms against 31.3 ms for 262,144 pixels at 256 bins on the Mac, and the fitted amplitudes are bit-identical. One thread takes 162.1 ms on the same data.
 
 Requires a FLIMKit with the `@fit_backend` hook.
 
@@ -14,10 +20,12 @@ Requires a FLIMKit with the `@fit_backend` hook.
 
 | File | What it does |
 |---|---|
-| `flimkit_accelerator_plugin/kernels.c` | The C kernels: fixed lifetime, Poisson fixed lifetime and free lifetime |
-| `flimkit_accelerator_plugin/kernels.cu` | The CUDA build of the free-lifetime and Poisson kernels |
-| `flimkit_accelerator_plugin/__init__.py` | Finds the shared library next to itself, declares its argument types, and wraps it as a backend whose `batch_fixed_tau` fills FLIMKit's maps |
-| `build.py` | Compiles the library for this machine and, with `--install`, copies the plugin folder into `~/.flimkit/plugins/` |
+| `flimkit_accelerator_plugin/kernels.c` | The C kernels: exact `nnls` and Poisson fixed lifetime, the one-component lifetime and distribution scans, and free lifetime |
+| `flimkit_accelerator_plugin/nnls_core.h` | The per-pixel `nnls` code (background, pile-up, subset projection, χ²) shared by the C and CUDA kernels |
+| `flimkit_accelerator_plugin/grid_core.h` | The per-pixel one-component scan, shared the same way |
+| `flimkit_accelerator_plugin/kernels.cu` | The CUDA build of the free-lifetime, Poisson, `nnls` and one-component lifetime scan kernels |
+| `flimkit_accelerator_plugin/__init__.py` | Finds the shared libraries next to itself, declares their argument types, and wraps them as a backend that fills FLIMKit's maps |
+| `build.py` | Compiles the libraries for this machine and, with `--install`, copies the plugin folder into `~/.flimkit/plugins/` |
 
 ## Installing
 
@@ -36,52 +44,74 @@ python build.py --plugin-dir DIR   # build, then copy the folder into DIR instea
 python build.py --no-cuda    # skip the CUDA kernel even when nvcc is present
 ```
 
-The kernel threads itself with pthreads, so there is nothing to install first and no OpenMP flag. `FLIMKIT_C_THREADS` caps the pool at run time.
-
 That needs a C compiler:
 
 - **Linux:** gcc or clang.
 - **macOS:** the Xcode command line tools.
-- **Windows:** `pip install ziglang`, which carries its own C compiler and Windows C runtime, so Visual Studio is not needed. MSVC works too if you have it. Zig's first Windows build takes a few minutes while it builds that runtime, and seconds after.
-- **CUDA, optional:** nvcc from the CUDA toolkit. `build.py` builds the GPU kernel when it finds nvcc and skips it otherwise, so nothing breaks without it. `--no-cuda` skips it anyway. A local build uses `-arch=native`, so it compiles for the cards in that machine and nothing else, which is what you want on hardware the CI matrix does not cover, a Jetson for instance. Without a visible card it falls back to nvcc's default, which is an sm_52 binary plus PTX that every newer card has to compile for itself on first load.
+- **Windows:** `pip install ziglang`, which carries its own C compiler and Windows C runtime, so Visual Studio is not needed. MSVC works too. Zig's first Windows build takes a few minutes while it builds that runtime, and seconds after.
+- **CUDA, optional:** nvcc from the CUDA toolkit (see [CUDA requirements](#cuda-requirements)). `build.py` looks for it on PATH, then in `CUDA_PATH`, `CUDA_HOME`, `/usr/local/cuda` and `/opt/cuda`, builds the GPU kernel when it finds it and skips it otherwise. `--no-cuda` skips it anyway. It compiles for the compute capabilities `nvidia-smi` reports for every card in the machine, or for the list in `CUDA_ARCHS` (`8.6,7.5`); without either it uses nvcc's default.
 
-No Python headers are needed, and nothing has to be installed for the threads.
+The threads are pthreads, so there is no OpenMP flag and no Python headers are needed. `FLIMKIT_C_THREADS` caps the pool at run time.
 
-Or skip the compiler. `.github/workflows/build.yml` builds the libraries for Linux x86_64 and aarch64, Windows x86_64 and arm64, and one universal2 for macOS, and attaches a drop-in folder per platform to the release. Download the one for your machine, unzip it into `~/.flimkit/plugins/`, and there is nothing to build. The CUDA library is built there too, for Pascal through Hopper with a PTX fallback for anything newer, so a card needs only its driver and no toolkit.
+Alternatively, `.github/workflows/build.yml` builds the libraries for Linux x86_64 and aarch64, Windows x86_64 and arm64, and one universal2 for macOS, and attaches a folder per platform to the release. Unzip the one for your machine into `~/.flimkit/plugins/` and nothing needs building. The CUDA library is built there too, with CUDA 12, for Pascal through Hopper with a PTX fallback for newer cards, so a card needs only its driver and no toolkit.
 
 Then tick "Load from ~/.flimkit/plugins" in `File > Preferences > Plugins` and restart. The Progress log says `using add-on fit backend 'accelerator'` on the first fit.
 
 It has to be installed as a folder, not as a wheel. Python cannot load compiled libraries from inside a zip ([zipimport](https://docs.python.org/3/library/zipimport.html)), and FLIMKit loads a folder from disk, so `ctypes` can open the library beside `__init__.py`. That also works in the compiled app, which has no `pip`.
 
+### CUDA requirements
+
+| | Built with `build.py` | Release download |
+|---|---|---|
+| CUDA toolkit | 12.0 or newer; tested with 12.1 and 13.1 | not needed |
+| NVIDIA driver | one that supports the toolkit used | 525.60 or newer on Linux, 527.41 or newer on Windows (CUDA 12) |
+| Compute capability | 5.0 or newer with CUDA 12, 7.5 or newer with CUDA 13 | 6.0 or newer: 6.0 to 9.0 compiled, newer cards through PTX |
+
+The kernels use no CUDA feature that sets a higher floor, so the limit is the toolkit's. They have been run on cards of compute capability 7.5 and 8.6. `nvidia-smi --query-gpu=name,compute_cap --format=csv` shows a card's compute capability. `build.py` reads the nvcc version, names any card in the machine that the toolkit cannot build for and leaves it on the C kernel, and skips the CUDA build when no card qualifies. A card left out by CUDA 13 can be built for with CUDA 12.
+
 ## What it covers
 
-**Fixed lifetime.** The Poisson estimator up to three components, and the `nnls` projection for one component, with or without a fit window. A time-varying background, pile-up correction, `nnls` with two or more components and anything else returns `None`, which hands the fit back to FLIMKit: to the GPU backend this one displaced, or to the CPU.
+**One component.** FLIMKit's lifetime scan (`batch_grid_scan_1exp`), with or without a fit window, a time-varying background and pile-up correction, and its distribution scan (`batch_dist_scan_unimodal`), with or without a fit window and a time-varying background. FLIMKit itself keeps a windowed fit with a time-varying background, and an incomplete decay with a fixed background, on its CPU path.
 
-**Free lifetime**, up to three exponentials, including a fit window and pile-up correction of the data. It takes FLIMKit's incomplete-decay term, a laser pulse period that adds the decay left over from earlier pulses, and advertises that with `free_tau_rep_period`, so FLIMKit only sends a period to a build that models it. It declines a time-varying background, pile-up folded into the model, and more than three components. It is the same projected Levenberg-Marquardt as FLIMKit's numba kernel, step for step, so the two agree: on 16,384 pixels at 256 bins the lifetime, amplitude, fraction and χ² maps match to 1e-14 relative, and kernel against kernel on the same inputs the parameters sit 1.7e-12 apart with identical iteration counts.
+**Fixed lifetime.** The `nnls` estimator up to three components, with or without a fit window, a time-varying background and pile-up correction, and the Poisson estimator up to three components. The Poisson estimator with a time-varying background or pile-up correction, more than three components and anything else returns `None`, which hands the fit back to FLIMKit: to the GPU backend this one displaced, or to the CPU.
 
-One-exponential scans and distribution fits are left to FLIMKit.
+**Free lifetime**, up to three exponentials, including a fit window and pile-up correction of the data. It takes FLIMKit's incomplete-decay term, a laser pulse period that adds the decay left over from earlier pulses, and advertises that with `free_tau_rep_period`, so FLIMKit only sends a period to a build that models it. It declines a time-varying background, pile-up folded into the model, and more than three components. It is the same projected Levenberg-Marquardt as FLIMKit's numba kernel, step for step: on 16,384 pixels at 256 bins the lifetime, amplitude, fraction and χ² maps match to 10⁻¹⁴ relative, and kernel against kernel on the same inputs the parameters differ by 1.7×10⁻¹² with identical iteration counts.
 
-| Fit | Where it runs | µs/px, 16,384 px at 256 bins, 10-core M4 |
+Distribution fits with two or more components and the summed DE fit are left to FLIMKit.
+
+| Fit | Where it runs | µs/px, 16,384 px at 256 bins, the Mac |
 |---|---|---|
 | Free lifetime, this add-on | C, all cores | 5.7 |
 | Free lifetime, FLIMKit | numba | 19.2 |
-| Free lifetime, CUDA build | see below, slower than C on a 48-core box | |
+| Free lifetime, CUDA build | slower than C on the Linux machine, see below | |
 
-That is the pattern for adding more kernels: write the C, add a method on `CKernels` with the signature in `flimkit/GPU/_base.py`, and decline the cases you have not covered.
+More kernels are added the same way: write the C, add a method on `CKernels` with the signature in `flimkit/GPU/_base.py`, and decline the cases not covered.
 
 To compare it against the built-in backends without uninstalling it, set `FLIMKIT_FIT_BACKEND` to `cuda`, `mlx`, `cpu` or `accelerator`.
 
-The add-on's version is `__version__` in `__init__.py`, and it shows in the Progress log when the backend is picked, so a user can say which build they have without unzipping anything. Separately, `__init__.py` checks the library's ABI version and refuses one built by an older copy of `build.py`, so rerun `python build.py --install` after pulling. The ABI is 6 as of the incomplete-decay term, which added the pulse period to the free-lifetime kernels, so a build from before it is refused and FLIMKit fits on its own.
+The add-on's version is `__version__` in `__init__.py`, and it shows in the Progress log when the backend is picked, so a user can say which build they have without unzipping anything. Separately, `__init__.py` checks the library's ABI version and refuses one built by an older copy of `build.py`, so rerun `python build.py --install` after pulling. The ABI is 9 as of the direct one-component scan, so a build from before it is refused and FLIMKit fits on its own.
 
-`FLIMKIT_C_THREADS` caps the CPU pool. Threads take 256-pixel chunks from a shared counter rather than one block each, because slow pixels cluster in real images.
+Threads take 256-pixel chunks from a shared counter rather than one block each, because slow pixels cluster in real images.
 
-## The CUDA kernel, and when it is worth building
+## Choosing CPU or GPU
 
-`kernels.cu` is the free-lifetime kernel for an NVIDIA card, one thread per pixel in double precision, with the launch bounded to a few Levenberg-Marquardt steps at a time so no launch outlasts the Windows display watchdog. Finished pixels drop out between launches, and a CUDA failure at any point returns a non-zero code, which falls back to the C kernel.
+With FLIMKit after 0.15.1 the add-on adds **Accelerator add-on fits on** under Plugin settings in `File > Preferences... > Plugins`:
 
-It gives the same answer as the C kernel, inside floating point. Measured on an RTX A5000 with CUDA 12.1 against the C kernel on 48 cores, same synthetic data into both, 65,536 pixels per case:
+| Choice | What it does |
+|---|---|
+| Auto (the default) | On the first fit of each kind and shape in a session, fits a sample of the pixels (up to 131,072 for `nnls`, 65,536 for the lifetime scan and Poisson, 4,096 for free lifetime) on both kernels and uses the faster for the rest of the session. The choice and both times are printed in the log. |
+| CPU (C kernels) | Never uses the GPU. |
+| GPU (CUDA kernels) | Uses CUDA wherever there is a CUDA kernel, falling back to C if it fails. |
 
-| Case | Worst τ difference |
+Without a CUDA build all three fit on C. `FLIMKIT_ACCEL_DEVICE=auto|cpu|gpu` overrides the setting, for scripts and for older FLIMKit versions, which have no plugin settings and otherwise get Auto. On the Linux machine, Auto picked C for `nnls` and Poisson on the pigskin image. Forcing the GPU there made the three-component Poisson fit take 38.6 s instead of 21.1 s. With fewer CPU threads the GPU is faster more often: with the C kernel held to 8 threads, the two-component `nnls` fit took 0.81 s on C and 0.64 s on CUDA.
+
+## The CUDA free-lifetime kernel
+
+The free-lifetime fit in `kernels.cu` runs one thread per pixel in double precision, with the launch bounded to a few Levenberg-Marquardt steps at a time so no launch outlasts the Windows display watchdog. Finished pixels drop out between launches, and a CUDA failure at any point returns a non-zero code, which falls back to the C kernel.
+
+It gives the same answer as the C kernel within floating point. Measured on the Linux machine, same synthetic data into both, 65,536 pixels per case:
+
+| Case | Largest τ difference |
 |---|---|
 | 2-exp, 400 photons/px | 0.010 ps |
 | 2-exp, 120 photons/px | 0.0002 ps |
@@ -90,23 +120,23 @@ It gives the same answer as the C kernel, inside floating point. Measured on an 
 | 1-exp, 2,000 photons/px | 0.000005 ps |
 | 2-exp, 4,096 bins | 0.000000 ps |
 
-Worst means one pixel out of 65,536. The median difference is below 1e-6 ps in every case, the reduced cost ratio is exactly 1.0, and the valid flags are identical. Shot noise on a 3 ns lifetime at 4,000 photons is around 60 to 70 ps, so none of this reaches a lifetime map.
+The largest difference is one pixel out of 65,536. The median difference is below 10⁻⁶ ps in every case, the reduced cost ratio is exactly 1.0, and the valid flags are identical. Shot noise on a 3 ns lifetime at 4,000 photons is around 60 to 70 ps, so none of this reaches a lifetime map.
 
-What is left is nvcc contracting multiply-adds into fma, which the host compiler does differently. Building with `-fmad=false` drops the worst case to 0.0014 ps and makes the per-pixel iteration counts match everywhere, including the three-exponential case where they otherwise diverge, and costs 4 to 30 per cent. It is not the default, because the difference it removes is invisible next to the photon statistics. Reach for it when comparing CPU and GPU maps against each other directly, not for ordinary fitting.
+The remaining difference comes from nvcc contracting multiply-adds into fma, which the host compiler does differently. Building with `-fmad=false` reduces the largest difference to 0.0014 ps and makes the per-pixel iteration counts match everywhere, including the three-exponential case where they otherwise diverge, at a cost of 4 to 30 per cent. It is not the default, because the difference is far below the photon statistics. It is useful when comparing CPU and GPU maps against each other directly, not for ordinary fitting.
 
-Both kernels ran every case with no failures, and pixels that used all 200 iterations had their state saved and resumed across launches, which is the part the watchdog logic depends on.
+Both kernels ran every case with no failures, and pixels that used all 200 iterations had their state saved and resumed across launches, which the watchdog logic depends on.
 
-It was slower than the C kernel on that machine, in every case:
+On the Linux machine it was slower than the C kernel in every case:
 
-| Pixels, 256 bins, 2-exp | C, 48 threads | CUDA, one A5000 |
+| Pixels, 256 bins, 2-exp | C, 48 threads | CUDA, one GPU |
 |---|---|---|
 | 4,096 | 6.21 µs/px | 69.44 µs/px |
 | 65,536 | 2.81 µs/px | 9.99 µs/px |
 | 262,144 | 2.67 µs/px | 5.11 µs/px |
 
-Two things drive that. The fit is float64, and an A5000 runs double precision at a small fraction of its single-precision rate, so the card is working with one hand tied. And 48 cores is a lot of CPU to beat. The gap closes as the batch grows, from 11x down to 1.9x, which is the fixed per-launch cost being amortised.
+Two factors account for this. The fit is float64, and that GPU runs double precision at a small fraction of its single-precision rate. And the C kernel had 48 threads. The ratio falls from 11 to 1.9 as the batch grows, as the fixed cost per launch is spread over more pixels.
 
-Where it should win is the machine most people actually have: a few CPU cores next to a decent card. That has not been measured. Build it and compare before assuming either way, and if the GPU loses, `--no-cuda` or deleting the CUDA library leaves the C kernel in charge.
+With fewer CPU threads the balance shifts towards the GPU, as the `nnls` figures above show, but the free-lifetime fit has not been timed that way. `--no-cuda`, or deleting the CUDA library, leaves the C kernel in use.
 
 ## Licence
 

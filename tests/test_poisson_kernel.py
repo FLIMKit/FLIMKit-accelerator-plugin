@@ -82,6 +82,6 @@ def test_backend_declines_what_it_cannot_do():
     big = basis([2.0, 4.0, 8.0, 16.0])
     assert backend.batch_fixed_tau(stack, big, np.ones(4) * 1e-9, 1, False, 0, None,
                                    estimator='poisson') is None
-    assert backend.batch_fixed_tau(stack, A, taus, 1, False, 0, None, estimator='nnls') is None
+    assert backend.batch_fixed_tau(stack, A, taus, 1, False, 0, None, estimator='nnls') is not None
     one = basis([5.0])
     assert backend.batch_fixed_tau(stack, one, taus[:1], 1, False, 0, None, estimator='nnls') is not None

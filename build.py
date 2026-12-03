@@ -23,7 +23,26 @@ def cuda_target():
     return 'libflimkit_accelerator_cuda.so'
 
 
-def cuda_arch_flags():
+# the oldest toolkit tested; kernels.cu uses no feature newer than CUDA 9
+MIN_CUDA = (12, 0)
+
+def nvcc_version(nvcc):
+    try:
+        out = subprocess.run([nvcc, '--version'], capture_output=True, text=True).stdout
+        release = out.split('release ')[1].split(',')[0]
+        return tuple(int(part) for part in release.split('.')[:2])
+    except:
+        return None
+
+def min_compute(version):
+    # CUDA 13 dropped Maxwell, Pascal and Volta; CUDA 12 builds from Maxwell (5.0)
+    if version is not None and version >= (13, 0):
+        return (7, 5)
+    return (5, 0)
+
+def cuda_arch_flags(minimum=(0, 0)):
+    # flags for each card in the machine the toolkit can build for; None when
+    # there are cards and it can build for none of them
     env = os.environ.get('CUDA_ARCHS')
     if env is not None and env.strip() != '':
         caps = [part.strip() for part in env.split(',') if part.strip()]
@@ -54,13 +73,18 @@ def cuda_arch_flags():
     flags = []
     for cap in unique:
         major, minor = [int(part) for part in cap.split('.')[:2]]
+        if (major, minor) < minimum:
+            print('  A card of compute capability ' + cap + ' is older than this CUDA builds for ('
+                  + str(minimum[0]) + '.' + str(minimum[1]) + ' and newer); it stays on the C kernel.'
+                  + (' CUDA 12 builds for it.' if (major, minor) >= (5, 0) else ''))
+            continue
         cc = str(major) + str(minor)
         sm = 'sm_' + cc
         flags.append('-gencode=arch=compute_' + cc + ',code=' + sm)
         flags.append('-gencode=arch=compute_' + cc + ',code=compute_' + cc)
     if len(flags) > 0:
         return flags
-    return []
+    return None
 
 
 def compile_command(out):
@@ -95,13 +119,35 @@ def build():
     print('Built ' + out + ' (' + str(lib.flimkit_c_threads()) + ' thread(s))')
     return out
 
+# where the CUDA installers put the toolkit when it is not on PATH
+CUDA_DIRS = ['/usr/local/cuda', '/opt/cuda']
+
+def find_nvcc():
+    nvcc = os.environ.get('NVCC') or shutil.which('nvcc')
+    if nvcc is not None:
+        return nvcc
+    name = 'nvcc.exe' if sys.platform == 'win32' else 'nvcc'
+    roots = [os.environ.get('CUDA_PATH'), os.environ.get('CUDA_HOME')] + CUDA_DIRS
+    for root in roots:
+        if root is not None and os.path.isfile(root + os.sep + 'bin' + os.sep + name):
+            return root + os.sep + 'bin' + os.sep + name
+    return None
+
 def build_cuda():
     out = PKG + os.sep + cuda_target()
-    nvcc = os.environ.get('NVCC') or shutil.which('nvcc')
+    nvcc = find_nvcc()
     if nvcc is None:
-        print('No nvcc on PATH, skipping the CUDA kernel. The add-on fits on the CPU.')
+        print('No nvcc found, skipping the CUDA kernel. The add-on fits on the CPU.')
         return None
-    arch_flags = cuda_arch_flags()
+    version = nvcc_version(nvcc)
+    if version is not None and version < MIN_CUDA:
+        print('CUDA ' + str(version[0]) + '.' + str(version[1]) + ' is older than 12.0, the oldest tested; '
+              + 'building anyway.')
+    arch_flags = cuda_arch_flags(min_compute(version))
+    if arch_flags is None:
+        print('No card in this machine is supported by this CUDA, skipping the CUDA kernel. '
+              'The add-on fits on the CPU.')
+        return None
     base = [nvcc, '-O3', '-shared', '-o', out]
     if sys.platform != 'win32':
         base += ['-Xcompiler', '-fPIC']
