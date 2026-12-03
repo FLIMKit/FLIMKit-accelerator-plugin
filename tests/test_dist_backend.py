@@ -93,14 +93,14 @@ def test_window_and_tvb_match_cpu(dist_type):
 def test_the_backend_handles_big_images():
     assert plugin.CKernels.dist_scan_blocked == True
 
-def test_the_float32_basis_is_scanned_directly_on_c_even_in_gpu_mode(monkeypatch):
-    # FLIMKit's distribution basis is float32, full rank in float64, so the scan is
-    # direct, which only the C kernel does
+def test_in_gpu_mode_the_scan_is_screened_and_matches_cpu(monkeypatch):
+    # the float32 screen keeps every row the C scan could pick, and C scores those
+    from test_grid_screen import FakeScreen
     monkeypatch.setenv('FLIMKIT_ACCEL_DEVICE', 'gpu')
-    cu = Recorder(lib, cuda=True)
-    backend = Spy(lib, cu)
-    assertSame(*fitBoth(makeStack([2.0], [1.0], seed=5), backend=backend))
-    assert cu.calls == []
+    cu = FakeScreen()
+    assertSame(*fitBoth(makeStack([2.0], [1.0], seed=5), backend=Spy(lib, cu)))
+    assertSame(*fitBoth(makeStack([2.0], [1.0], seed=6), tvb=True, backend=Spy(lib, cu)))
+    assert cu.calls == 2
 
 def test_a_fractional_float64_stack_matches_cpu():
     # the CPU distribution scan reads the stack as float32
@@ -119,3 +119,12 @@ def test_mismatched_grid_lengths_are_declined():
     assert backend.batch_dist_scan_unimodal(stack, basis, bb, pairs, *args) is not None
     assert backend.batch_dist_scan_unimodal(stack, basis, bb[:-1], pairs, *args) is None
     assert backend.batch_dist_scan_unimodal(stack, basis, bb, pairs[:-1], *args) is None
+
+def test_the_distribution_basis_is_scanned_directly_without_an_svd(monkeypatch):
+    # FLIMKit's float32 distribution basis is full rank in float64, so the SVD search
+    # can only end in the direct scan; it is skipped
+    def refuse(scan):
+        raise AssertionError('reduced_basis called for the distribution scan')
+    monkeypatch.setattr(plugin, 'reduced_basis', refuse)
+    assertSame(*fitBoth(makeStack([2.0], [1.0])))
+    assertSame(*fitBoth(makeStack([2.0], [1.0]), tvb=True))

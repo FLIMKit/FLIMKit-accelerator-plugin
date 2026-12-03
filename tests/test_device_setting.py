@@ -23,7 +23,7 @@ class Recorder:
         target = name.replace('flimkit_cu_', 'flimkit_c_')
         fn = getattr(self.c_lib, target)
         fitting = target in ('flimkit_c_fixed_tau_nnls', 'flimkit_c_fixed_tau_poisson',
-                             'flimkit_c_free_tau', 'flimkit_c_grid_scan_1exp')
+                             'flimkit_c_free_tau')
 
         def call(*args):
             if fitting == False:
@@ -32,8 +32,7 @@ class Recorder:
             time.sleep(self.delay)
             if self.rc is not None:
                 return self.rc
-            if self.cuda == True and target in ('flimkit_c_fixed_tau_nnls',
-                                                'flimkit_c_grid_scan_1exp'):
+            if self.cuda == True and target == 'flimkit_c_fixed_tau_nnls':
                 args = args[:-1]
             return fn(*args)
         return call
