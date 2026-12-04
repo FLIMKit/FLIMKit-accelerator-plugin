@@ -64,7 +64,7 @@ def cpuScan(row, basis_fit, idx, tvb_f=None, n_sync=0.0):
     model = amp * basis_fit[g] + bg
     return g, amp, 0.0, bg, row[idx], model, costs, float((y ** 2).sum())
 
-def runScan(stack, idx=None, tvb=None, n_sync=0.0, cuda=None, budget=1 << 28):
+def runScan(stack, idx=None, tvb=None, n_sync=0.0):
     B, _ = basisGrid(stack.shape[1])
     n_rows, n_bins = stack.shape
     idx = np.arange(n_bins, dtype=np.int64) if idx is None else np.asarray(idx, dtype=np.int64)
@@ -77,10 +77,7 @@ def runScan(stack, idx=None, tvb=None, n_sync=0.0, cuda=None, budget=1 << 28):
             t['vt'], t['vt'].shape[0], t['w'], t['w'].shape[0], t['bb'], t['basis'], t['tvb'],
             t['up'], t['has_tvb'], float(n_sync), out['best'], out['amp'], out['tvb'], out['bg'],
             out['num'], out['exp'], out['valid']]
-    if cuda is None:
-        rc = lib.flimkit_c_grid_scan_1exp(*args)
-    else:
-        rc = cuda.flimkit_cu_grid_scan_1exp(*(args + [budget]))
+    rc = lib.flimkit_c_grid_scan_1exp(*args)
     return rc, out, B[:, idx], idx
 
 def checkAgainstCpu(stack, idx=None, tvb=None, n_sync=0.0):

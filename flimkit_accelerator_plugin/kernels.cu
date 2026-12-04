@@ -5,8 +5,8 @@
  * outlasts the Windows display watchdog, and finished pixels drop out between
  * launches. The step sequence is the one in kernels.c, so the lifetimes match.
  *
- * flimkit_cu_grid_scan_1exp is the one-exponential lifetime scan, sharing
- * grid_core.h with kernels.c and the same block data path (run_blocks).
+ * flimkit_cu_grid_screen screens the one-component scans (lifetime, and
+ * distribution centre and width) in float32 for kernels.c to score exactly.
  *
  * flimkit_cu_fixed_tau_nnls is the exact NNLS from kernels.c, sharing its
  * per-pixel code through nnls_core.h; the image crosses once, in its own dtype.
@@ -31,7 +31,7 @@
 #define MAX_PP 36
 #define BLOCK 128
 
-extern "C" EXPORT int flimkit_cu_abi_version(void) { return 12; }
+extern "C" EXPORT int flimkit_cu_abi_version(void) { return 13; }
 
 extern "C" EXPORT int flimkit_cu_available(void)
 {
@@ -42,6 +42,12 @@ extern "C" EXPORT int flimkit_cu_available(void)
 }
 
 extern "C" EXPORT int flimkit_cu_threads(void) { return 0; }
+
+extern "C" EXPORT int flimkit_cu_device_count(void)
+{
+    int n = 0;
+    return cudaGetDeviceCount(&n) == cudaSuccess ? n : 0;
+}
 
 __device__ static int cholesky_solve(double *A, double *b, int n)
 {
@@ -930,101 +936,166 @@ done:
     return rc;
 }
 
-#include "grid_core.h"
 
-__global__ void grid_kernel(int64_t n_bins, int64_t part, int64_t st, const int64_t *idx,
-                            int64_t n_idx, const double *vt, int64_t r, const double *w,
-                            int64_t n_grid, const double *bb, const double *basis,
-                            const double *tvb, const double *up, int64_t has_tvb, double n_sync,
-                            double *scratch, double *amp, double *tvb_out, double *bg,
-                            double *numerator, double *expected, int32_t *best, uint8_t *valid,
-                            int *failed)
+/* ---- screened scan: the grid scans' products in float32, candidates for C ----
+ *
+ * S = work32 @ w32^T, each 32-term slice summed in float32 and the slices in
+ * double, so |S - y.w| <= (SC_TK + 4) u |y| |w| with u = 2^-24 (the inputs'
+ * rounding, the slice, the final float). A row can be the full scan's choice
+ * only if its upper bound on pos(bd)^2 / bb reaches the best lower bound; those
+ * rows go back, ascending, and C scores them exactly (flimkit_c_grid_rescore). */
+
+#define SC_TM 64
+#define SC_TN 64
+#define SC_TK 32
+
+__global__ static void screen_gemm(const float *A, const float *B, int64_t n, int64_t G,
+                                   int64_t K, float *S)
 {
-    int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (p >= part)
+    __shared__ float As[SC_TK][SC_TM + 1];
+    __shared__ float Bs[SC_TK][SC_TN + 1];
+    int tx = threadIdx.x % 16, ty = threadIdx.x / 16;
+    int64_t p0 = (int64_t)blockIdx.y * SC_TM, g0 = (int64_t)blockIdx.x * SC_TN;
+    double acc[4][4];
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++)
+            acc[i][j] = 0.0;
+    for (int64_t k0 = 0; k0 < K; k0 += SC_TK) {
+        for (int e = threadIdx.x; e < SC_TM * SC_TK; e += blockDim.x) {
+            int i = e / SC_TK, k = e % SC_TK;
+            int64_t p = p0 + i, kk = k0 + k, g = g0 + i;
+            As[k][i] = (p < n && kk < K) ? A[p * K + kk] : 0.0f;
+            Bs[k][i] = (g < G && kk < K) ? B[g * K + kk] : 0.0f;
+        }
+        __syncthreads();
+        float part[4][4];
+        for (int i = 0; i < 4; i++)
+            for (int j = 0; j < 4; j++)
+                part[i][j] = 0.0f;
+        for (int k = 0; k < SC_TK; k++) {
+            float a[4], b[4];
+            for (int i = 0; i < 4; i++) {
+                a[i] = As[k][ty * 4 + i];
+                b[i] = Bs[k][tx * 4 + i];
+            }
+            for (int i = 0; i < 4; i++)
+                for (int j = 0; j < 4; j++)
+                    part[i][j] = fmaf(a[i], b[j], part[i][j]);
+        }
+        for (int i = 0; i < 4; i++)
+            for (int j = 0; j < 4; j++)
+                acc[i][j] += (double)part[i][j];
+        __syncthreads();
+    }
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) {
+            int64_t p = p0 + ty * 4 + i, g = g0 + tx * 4 + j;
+            if (p < n && g < G)
+                S[p * G + g] = (float)acc[i][j];
+        }
+}
+
+/* one warp per pixel; dsq < 0 marks a pixel C refused, which gets no candidates */
+__global__ static void screen_select(const float *S, int64_t n, int64_t G, const double *wnorm,
+                                     const double *bb, const double *dsq, double eps_rel,
+                                     int64_t max_cand, int32_t *count, int32_t *cand)
+{
+    int64_t p = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    int lane = threadIdx.x % 32;
+    if (p >= n)
         return;
-    /* scratch planes, bin-major: row, work, y (n_bins each), then z (r) */
-    double *row = scratch + p, *work = row + n_bins * st, *y = work + n_bins * st;
-    double *z = y + n_bins * st;
-    if (scan_pixel(row, n_bins, idx, n_idx, vt, r, w, n_grid, bb, basis, tvb, up, has_tvb,
-                   n_sync, work, y, z, st, best + p, amp + p, tvb_out + p, bg + p,
-                   numerator + p, expected + p, valid + p) != 0)
-        *failed = 1;
+    double d = dsq[p];
+    if (d < 0.0) {
+        if (lane == 0)
+            count[p] = 0;
+        return;
+    }
+    double sq = sqrt(d), best_lo = 0.0;
+    const float *row = S + p * G;
+    for (int64_t g = lane; g < G; g += 32) {
+        double lo = (double)row[g] - eps_rel * wnorm[g] * sq;
+        lo = lo > 0.0 ? lo * lo / bb[g] : 0.0;
+        best_lo = lo > best_lo ? lo : best_lo;
+    }
+    for (int off = 16; off > 0; off /= 2) {
+        double o = __shfl_xor_sync(0xffffffffu, best_lo, off);
+        best_lo = o > best_lo ? o : best_lo;
+    }
+    /* a little below, for the rounding of C's own float64 costs */
+    double cut = best_lo - (1e-12 * best_lo + 1e-15 * d);
+    int64_t c = 0;
+    for (int64_t base = 0; base < G; base += 32) {
+        int64_t g = base + lane;
+        int keep = 0;
+        if (g < G) {
+            double hi = (double)row[g] + eps_rel * wnorm[g] * sq;
+            hi = hi > 0.0 ? hi * hi / bb[g] : 0.0;
+            keep = hi >= cut ? 1 : 0;
+        }
+        unsigned m = __ballot_sync(0xffffffffu, keep);
+        if (keep == 1) {
+            int64_t at = c + __popc(m & ((1u << lane) - 1u));
+            if (at < max_cand)
+                cand[p * max_cand + at] = (int32_t)g;
+        }
+        c += __popc(m);
+    }
+    if (lane == 0)
+        count[p] = (int32_t)(c < 2147483647 ? c : 2147483647);
 }
 
-typedef struct {
-    int64_t n_bins, n_idx, r, n_grid, has_tvb;
-    double n_sync;
-    const int64_t *idx;
-    const double *vt, *w, *bb, *basis, *tvb, *up;
-} grid_ctx;
-
-static void grid_launch(void *c, cudaStream_t s, int64_t part, int64_t chunk,
-                        double *d_scratch, char **d_planes, int *d_fail)
+/* work32 (n x n_idx) from flimkit_c_grid_prep32 against w32 (n_grid x n_idx), the
+ * scanned basis; wnorm its float64 row norms, bb the scan's. count[p] is the number
+ * of candidates, cand[p * max_cand ...] the first max_cand of them, ascending.
+ * Runs on GPU device, for the calling thread. Returns 0, -1 bad arguments, -4 any
+ * CUDA failure. */
+extern "C" EXPORT int flimkit_cu_grid_screen(const float *work32, int64_t n, int64_t n_idx,
+                                             const float *w32, int64_t n_grid,
+                                             const double *wnorm, const double *bb,
+                                             const double *dsq, double eps_rel,
+                                             int64_t max_cand, int32_t *count, int32_t *cand,
+                                             int64_t device)
 {
-    grid_ctx *g = (grid_ctx *)c;
-    grid_kernel<<<(unsigned)((part + BLOCK - 1) / BLOCK), BLOCK, 0, s>>>(
-        g->n_bins, part, chunk, g->idx, g->n_idx, g->vt, g->r, g->w, g->n_grid, g->bb,
-        g->basis, g->tvb, g->up, g->has_tvb, g->n_sync, d_scratch, (double *)d_planes[0],
-        (double *)d_planes[1], (double *)d_planes[2], (double *)d_planes[3],
-        (double *)d_planes[4], (int32_t *)d_planes[5], (uint8_t *)d_planes[6], d_fail);
-}
-
-/* flimkit_c_grid_scan_1exp on the GPU, same arguments plus budget_bytes; the
- * reduced tables only (r >= 1), the direct scan stays on the CPU for now.
- * Returns 0, -1 bad arguments, -3 n_sync <= a pixel's photons, -4 any CUDA failure. */
-extern "C" EXPORT int flimkit_cu_grid_scan_1exp(
-    const void *stack, int64_t dtype, int64_t n_bins,
-    const int64_t *pix, int64_t n_pix, const int64_t *idx, int64_t n_idx,
-    const double *vt, int64_t r, const double *w, int64_t n_grid, const double *bb,
-    const double *basis, const double *tvb, const double *up, int64_t has_tvb, double n_sync,
-    int32_t *best, double *amp, double *tvb_out, double *bg,
-    double *numerator, double *expected, uint8_t *valid,
-    int64_t budget_bytes)
-{
-    if (dtype_ok(dtype) == 0 || n_idx < 1 || n_idx > n_bins || r < 1 || r > n_idx
-            || n_grid < 1 || n_grid > 2147483647)
+    if (n_idx < 1 || n_grid < 1 || n_grid > 2147483647 || max_cand < 1 || n < 0 || device < 0)
         return -1;
-    if (n_pix < 1)
+    if (n == 0)
         return 0;
-    has_tvb = has_tvb == 1 ? 1 : 0;
+    if (cudaSetDevice((int)device) != cudaSuccess)
+        return -4;
     int rc = 0;
-    int64_t n_tvb = has_tvb == 1 ? n_idx : 1;
-    void *d_idx = NULL, *d_vt = NULL, *d_w = NULL, *d_bb = NULL, *d_basis = NULL;
-    void *d_tvb = NULL, *d_up = NULL;
-    grid_ctx g;
-    plane_t planes[7] = {{(char *)amp, 8}, {(char *)tvb_out, 8}, {(char *)bg, 8},
-                         {(char *)numerator, 8}, {(char *)expected, 8}, {(char *)best, 4},
-                         {(char *)valid, 1}};
-    if ((rc = upload(&d_idx, idx, (size_t)n_idx * sizeof(int64_t))) != 0) goto done;
-    if ((rc = upload(&d_vt, vt, (size_t)(r * n_idx) * sizeof(double))) != 0) goto done;
-    if ((rc = upload(&d_w, w, (size_t)(n_grid * r) * sizeof(double))) != 0) goto done;
+    void *d_a = NULL, *d_b = NULL, *d_s = NULL, *d_wn = NULL, *d_bb = NULL, *d_dsq = NULL;
+    void *d_count = NULL, *d_cand = NULL;
+    if ((rc = upload(&d_a, work32, (size_t)(n * n_idx) * sizeof(float))) != 0) goto done;
+    if ((rc = upload(&d_b, w32, (size_t)(n_grid * n_idx) * sizeof(float))) != 0) goto done;
+    if ((rc = upload(&d_wn, wnorm, (size_t)n_grid * sizeof(double))) != 0) goto done;
     if ((rc = upload(&d_bb, bb, (size_t)n_grid * sizeof(double))) != 0) goto done;
-    if ((rc = upload(&d_basis, basis, (size_t)(n_grid * n_idx) * sizeof(double))) != 0) goto done;
-    if ((rc = upload(&d_tvb, tvb, (size_t)n_tvb * sizeof(double))) != 0) goto done;
-    if ((rc = upload(&d_up, up, (size_t)(2 * n_idx) * sizeof(double))) != 0) goto done;
-    g.n_bins = n_bins;
-    g.n_idx = n_idx;
-    g.r = r;
-    g.n_grid = n_grid;
-    g.has_tvb = has_tvb;
-    g.n_sync = n_sync;
-    g.idx = (const int64_t *)d_idx;
-    g.vt = (const double *)d_vt;
-    g.w = (const double *)d_w;
-    g.bb = (const double *)d_bb;
-    g.basis = (const double *)d_basis;
-    g.tvb = (const double *)d_tvb;
-    g.up = (const double *)d_up;
-    rc = run_blocks(stack, dtype, n_bins, pix, n_pix, budget_bytes, 3 * n_bins + r, planes, 7,
-                    grid_launch, &g);
+    if ((rc = upload(&d_dsq, dsq, (size_t)n * sizeof(double))) != 0) goto done;
+    if (cudaMalloc(&d_s, (size_t)(n * n_grid) * sizeof(float)) != cudaSuccess
+            || cudaMalloc(&d_count, (size_t)n * sizeof(int32_t)) != cudaSuccess
+            || cudaMalloc(&d_cand, (size_t)(n * max_cand) * sizeof(int32_t)) != cudaSuccess) {
+        rc = -4;
+        goto done;
+    }
+    {
+        dim3 grid((unsigned)((n_grid + SC_TN - 1) / SC_TN), (unsigned)((n + SC_TM - 1) / SC_TM));
+        screen_gemm<<<grid, 256>>>((const float *)d_a, (const float *)d_b, n, n_grid, n_idx,
+                                   (float *)d_s);
+        screen_select<<<(unsigned)((n * 32 + 255) / 256), 256>>>(
+            (const float *)d_s, n, n_grid, (const double *)d_wn, (const double *)d_bb,
+            (const double *)d_dsq, eps_rel, max_cand, (int32_t *)d_count, (int32_t *)d_cand);
+    }
+    if (cudaGetLastError() != cudaSuccess
+            || cudaMemcpy(count, d_count, (size_t)n * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess
+            || cudaMemcpy(cand, d_cand, (size_t)(n * max_cand) * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess)
+        rc = -4;
 done:
-    cudaFree(d_idx);
-    cudaFree(d_vt);
-    cudaFree(d_w);
+    cudaFree(d_a);
+    cudaFree(d_b);
+    cudaFree(d_s);
+    cudaFree(d_wn);
     cudaFree(d_bb);
-    cudaFree(d_basis);
-    cudaFree(d_tvb);
-    cudaFree(d_up);
+    cudaFree(d_dsq);
+    cudaFree(d_count);
+    cudaFree(d_cand);
     return rc;
 }

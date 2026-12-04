@@ -18,7 +18,7 @@ class Spy(plugin.CKernels):
         self.results.append(maps)
         return maps
 
-def fitBoth(stack, fit_idx=None, tvb=False, pileup=False):
+def fitBoth(stack, fit_idx=None, tvb=False, pileup=False, backend=None):
     popt = np.array([2.0e-9, 1.0, 0.0])
     kw = dict(stack=stack, tcspc_res=RES, n_bins=N_BINS, irf_prompt=irf(), has_tail=False,
               fit_bg=False, fit_sigma=False, global_popt=popt, n_exp=1, min_photons=50,
@@ -28,7 +28,7 @@ def fitBoth(stack, fit_idx=None, tvb=False, pileup=False):
     if pileup == True:
         kw.update(correct_pileup=True,
                   n_sync=50.0 * float(stack.sum(axis=2).max()) * NY * NX)
-    backend = Spy(lib)
+    backend = backend or Spy(lib)
     cpu = fit_per_pixel(**kw, use_gpu=False)
     addon = fit_per_pixel(**kw, gpu_backend=backend)
     assert len(backend.results) == 1 and backend.results[0] is not None, 'add-on declined'
@@ -77,3 +77,31 @@ def test_mismatched_grid_lengths_are_declined():
     assert backend.batch_grid_scan_1exp(stack, basis, bb, taus, 50, False, 0) is not None
     assert backend.batch_grid_scan_1exp(stack, basis, bb, taus[:-1], 50, False, 0) is None
     assert backend.batch_grid_scan_1exp(stack, basis[:, :-1], bb, taus, 50, False, 0) is None
+
+@pytest.mark.parametrize('tvb,pileup', [(False, False), (True, False), (False, True)])
+def test_in_gpu_mode_the_scan_is_screened_and_matches_cpu(monkeypatch, tvb, pileup):
+    from test_grid_screen import FakeScreen
+    monkeypatch.setenv('FLIMKIT_ACCEL_DEVICE', 'gpu')
+    cu = FakeScreen()
+    assertSameMaps(*fitBoth(makeStack([2.0], [1.0], seed=4), tvb=tvb, pileup=pileup,
+                            backend=Spy(lib, cu)))
+    assert cu.calls == 1
+
+def test_a_screened_scan_in_many_blocks_matches_cpu(monkeypatch):
+    # the GPU path prepares, screens and rescores a block of pixels at a time
+    from test_grid_screen import FakeScreen
+    monkeypatch.setenv('FLIMKIT_ACCEL_DEVICE', 'gpu')
+    cu = FakeScreen()
+    backend = Spy(lib, cu)
+    backend.block_bytes = lambda: 1
+    stack = np.tile(makeStack([2.0], [1.0], seed=7), (6, 6, 1))
+    assertSameMaps(*fitBoth(stack, backend=backend))
+    assert cu.calls == 2
+
+def test_the_blocks_are_spread_over_every_card(monkeypatch):
+    from test_grid_screen import FakeScreen
+    monkeypatch.setenv('FLIMKIT_ACCEL_DEVICE', 'gpu')
+    cu = FakeScreen(devices=3)
+    stack = np.tile(makeStack([2.0], [1.0], seed=8), (8, 8, 1))
+    assertSameMaps(*fitBoth(stack, backend=Spy(lib, cu)))
+    assert cu.used == {0, 1, 2}

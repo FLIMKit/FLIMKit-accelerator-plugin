@@ -16,9 +16,9 @@ except ImportError:
     get_setting = None
     register_setting = None
 
-__version__ = '0.9.0'
+__version__ = '0.10.0'
 FLIMKIT_PLUGIN_API = 1
-ABI_VERSION = 12
+ABI_VERSION = 13
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEVICE_SETTING = 'accelerator.device'
 DEVICE_LABEL = 'Accelerator add-on fits on'
@@ -26,6 +26,8 @@ DEVICES = [('auto', 'Auto: time both, use the faster'),
            ('cpu', 'CPU (C kernels)'),
            ('gpu', 'GPU (CUDA kernels)')]
 AUTO_SAMPLE = {'nnls': 131072, 'grid': 65536, 'poisson': 65536, 'free-tau': 4096}
+# Auto decides only on a batch at least this large; a nearly empty tile would time launch overheads
+AUTO_MIN = {k: v // 8 for k, v in AUTO_SAMPLE.items()}
 
 def device():
     env = os.environ.get('FLIMKIT_ACCEL_DEVICE', '').strip().lower()
@@ -47,6 +49,13 @@ GRID_ARGS = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64, _i64p, ctypes.c_in
              ctypes.c_int64, ctypes.c_double,
              np.ctypeslib.ndpointer(np.int32, flags='C_CONTIGUOUS'), _f64, _f64, _f64, _f64, _f64,
              np.ctypeslib.ndpointer(np.uint8, flags='C_CONTIGUOUS')]
+
+# the CUDA screen of the grid scans: float32 products in 32-term slices, so each is
+# within (SCREEN_TK + 4) float32 roundings of |y| |w| (twice that kept as margin);
+# a pixel with more candidates than SCREEN_MAX_CAND is scanned in full by C
+SCREEN_TK = 32
+SCREEN_EPS = 2.0 * (SCREEN_TK + 4) * 2.0 ** -24
+SCREEN_MAX_CAND = 64
 
 SKETCH = 64
 SKETCH_MAX = 256
@@ -88,7 +97,7 @@ def reduced_basis(scan):
         return None
     return vt[:r]
 
-def grid_tables(basis_fit, tvb_f=None, bb=None):
+def grid_tables(basis_fit, tvb_f=None, bb=None, direct=False):
     # per image, small: the scanned basis (TVB-projected when there is a TVB
     # profile), its row norms, and its SVD kept to rounding for the kernels
     basis = np.ascontiguousarray(basis_fit, dtype=np.float64)
@@ -105,7 +114,7 @@ def grid_tables(basis_fit, tvb_f=None, bb=None):
         has_tvb = 1
     if bb is None or tvb_f is not None:
         bb = np.maximum((scan ** 2).sum(axis=1), 1e-20)
-    vt = reduced_basis(scan)
+    vt = None if direct == True else reduced_basis(scan)
     if vt is None:
         # direct: w is the scanned basis and there is no vt (r = 0)
         vt = np.zeros((0, n_idx))
@@ -114,7 +123,12 @@ def grid_tables(basis_fit, tvb_f=None, bb=None):
         w = scan @ vt.T
     return dict(vt=np.ascontiguousarray(vt), w=np.ascontiguousarray(w),
                 bb=np.ascontiguousarray(bb, dtype=np.float64), basis=basis, tvb=tvb,
-                up=np.ascontiguousarray(up), has_tvb=has_tvb)
+                up=np.ascontiguousarray(up), has_tvb=has_tvb, scan=scan)
+
+def screen_tables(t):
+    # the scanned basis in float32 for the CUDA screen, and its float64 row norms
+    return dict(w32=np.ascontiguousarray(t['scan'], dtype=np.float32),
+                wnorm=np.sqrt((t['scan'] ** 2).sum(axis=1)))
 
 def library_name():
     if sys.platform == 'win32':
@@ -156,8 +170,10 @@ def load_cuda_library(path=None):
                                               f64, i64, f64, i64, f64, i64, f64, f, f64, f64,
                                               f64, f64, u8, i64]
     lib.flimkit_cu_fixed_tau_nnls.restype = ctypes.c_int
-    lib.flimkit_cu_grid_scan_1exp.argtypes = GRID_ARGS + [i64]
-    lib.flimkit_cu_grid_scan_1exp.restype = ctypes.c_int
+    lib.flimkit_cu_grid_screen.argtypes = [f32, i64, i64, f32, i64, f64, f64, f64, f, i64, i32p, i32p,
+                                           i64]
+    lib.flimkit_cu_grid_screen.restype = ctypes.c_int
+    lib.flimkit_cu_device_count.restype = ctypes.c_int
     return lib
 
 def load_library(path=None):
@@ -200,6 +216,10 @@ def load_library(path=None):
     lib.flimkit_c_summed_cost.argtypes = [f64, i64, i64, i64, f64, f64, i64, i64, i64p, i64, f, f, f,
                                           i64, i64, i64, vp, i64, f, i64, vp, f64]
     lib.flimkit_c_summed_cost.restype = ctypes.c_int
+    lib.flimkit_c_grid_prep32.argtypes = [vp, i64, i64, i64p, i64, i64p, i64, f64, f64, i64, f, f32, f64]
+    lib.flimkit_c_grid_prep32.restype = ctypes.c_int
+    lib.flimkit_c_grid_rescore.argtypes = GRID_ARGS + [i32p, i32p, i64]
+    lib.flimkit_c_grid_rescore.restype = ctypes.c_int
     return lib
 
 MAX_EXP = 3
@@ -252,6 +272,9 @@ class CKernels(PluginBackend):
         # Auto: time both kernels once per fit shape on a sample of the pixels
         if key in self._faster:
             return self._faster[key]
+        if n < AUTO_MIN[name]:
+            # too few pixels to time; fit on C and decide on a later, larger batch
+            return 'C'
         m = min(n, AUTO_SAMPLE[name])
         call(cu_fn, 0, min(m, 256))
         t0 = time.perf_counter()
@@ -344,18 +367,60 @@ class CKernels(PluginBackend):
         head = [flat.ctypes.data, DTYPES[flat.dtype], n_bins]
         tables = [idx, idx.size, t['vt'], t['vt'].shape[0], t['w'], t['w'].shape[0], t['bb'],
                   t['basis'], t['tvb'], t['up'], t['has_tvb'], n_sync]
-        # the CUDA kernel takes the reduced tables only
+        # on the GPU: C prepares each pixel, CUDA screens every row in float32, and C
+        # scores the rows the screen kept exactly as the full scan does
         cu_fn = None
-        if self._cuda is not None and t['vt'].shape[0] > 0:
-            cu_fn = self._cuda.flimkit_cu_grid_scan_1exp
+        if self._cuda is not None:
+            cu_fn = self._cuda.flimkit_cu_grid_screen
+            sc = screen_tables(t)
+        n_grid = t['bb'].size
+        per_pixel = 4 * (idx.size + n_grid + SCREEN_MAX_CAND) + 16
+
+        def outs(a0, a1):
+            return [best[a0:a1], amp[a0:a1], tvb[a0:a1], bg[a0:a1], numerator[a0:a1],
+                    expected[a0:a1], valid[a0:a1]]
+
+        def block(b0, b1, dev):
+            m = b1 - b0
+            work32 = np.empty((m, idx.size), dtype=np.float32)
+            dsq = np.empty(m)
+            rc = self._lib.flimkit_c_grid_prep32(*(head + [pix[b0:b1], m, idx, idx.size, t['tvb'],
+                                                           t['up'], t['has_tvb'], n_sync, work32, dsq]))
+            if rc != 0:
+                return rc
+            count = np.empty(m, dtype=np.int32)
+            cand = np.empty((m, SCREEN_MAX_CAND), dtype=np.int32)
+            rc = cu_fn(work32, m, idx.size, sc['w32'], n_grid, sc['wnorm'], t['bb'], dsq,
+                       SCREEN_EPS, SCREEN_MAX_CAND, count, cand, dev)
+            if rc != 0:
+                return rc
+            return self._lib.flimkit_c_grid_rescore(*(head + [pix[b0:b1], m] + tables + outs(b0, b1)
+                                                      + [count, cand, SCREEN_MAX_CAND]))
+
+        def screened(a0, a1):
+            # blocks dealt out to every card, one host thread each (ctypes drops the GIL)
+            n_dev = max(1, int(self._cuda.flimkit_cu_device_count()))
+            step = max(1024, min(int(self.block_bytes()) // per_pixel, -(-(a1 - a0) // n_dev)))
+            starts = list(range(a0, a1, step))
+            n_dev = min(n_dev, len(starts))
+
+            def lane(dev):
+                for b0 in starts[dev::n_dev]:
+                    rc = block(b0, min(a1, b0 + step), dev)
+                    if rc != 0:
+                        return rc
+                return 0
+            if n_dev == 1:
+                return lane(0)
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(n_dev) as pool:
+                codes = list(pool.map(lane, range(n_dev)))
+            return next((rc for rc in codes if rc != 0), 0)
 
         def call(fn, a0, a1):
-            args = (head + [pix[a0:a1], a1 - a0] + tables
-                    + [best[a0:a1], amp[a0:a1], tvb[a0:a1], bg[a0:a1], numerator[a0:a1],
-                       expected[a0:a1], valid[a0:a1]])
             if fn is cu_fn:
-                args.append(int(self.block_bytes()))
-            return fn(*args)
+                return screened(a0, a1)
+            return fn(*(head + [pix[a0:a1], a1 - a0] + tables + outs(a0, a1)))
         key = kind + (n_bins, idx.size, t['has_tvb'], n_sync > 0, flat.dtype.str)
         rc = self._run('grid', key, n, self._lib.flimkit_c_grid_scan_1exp, cu_fn, call)
         if rc == -3:
@@ -393,10 +458,11 @@ class CKernels(PluginBackend):
         if valid_idx.size == 0:
             return maps
         # the CPU scans the float32 basis in float64, with the hook's float32 row norms
-        # without TVB and float64 norms of the projected basis with it
+        # without TVB and float64 norms of the projected basis with it. A float32 basis
+        # is full rank in float64, so the SVD search would end in the direct scan anyway
         t = grid_tables(basis.astype(np.float64),
                         np.asarray(tvb_profile, dtype=np.float64)[idx] if with_tvb == True else None,
-                        bb=np.asarray(bb_grid).astype(np.float64))
+                        bb=np.asarray(bb_grid).astype(np.float64), direct=True)
         out = self._grid_scan(flat, valid_idx, idx, t, 0.0, ('dist', basis.shape[0]))
         if out is None:
             return None

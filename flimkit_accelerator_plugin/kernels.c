@@ -43,7 +43,7 @@
 #include "grid_core.h"
 #include "dist_core.h"
 
-EXPORT int flimkit_c_abi_version(void) { return 12; }
+EXPORT int flimkit_c_abi_version(void) { return 13; }
 
 static int cpu_count(void)
 {
@@ -1021,6 +1021,11 @@ typedef struct {
     uint8_t *valid;
     volatile int pileup_failed;
     int64_t tile;
+    /* screened scan: candidate rows per pixel from the GPU, and the float32 vectors for it */
+    const int32_t *count, *cand;
+    int64_t max_cand;
+    float *work32;
+    double *dsq;
 } grid_t;
 
 /* up to 32 pixels per tile, fewer for long decays so a thread's tile stays near 1 MB */
@@ -1037,6 +1042,35 @@ static void *grid_local(void *work)
 {
     const grid_t *g = (const grid_t *)work;
     return malloc((size_t)(g->tile * grid_slot(g)) * sizeof(double));
+}
+
+#if defined(_MSC_VER)
+#define NOINLINE __declspec(noinline)
+#else
+#define NOINLINE __attribute__((noinline))
+#endif
+
+/* The scan's product of grid row wrow with one pixel: through z with the SVD
+ * (r > 0), else directly with eight partial sums so it vectorises (a different
+ * rounding order, as numpy's BLAS has on the CPU path). One compiled copy, so
+ * the full scan and the rescoring of screened candidates round alike. */
+NOINLINE static double row_dot(const double *wrow, const double *wk, const double *z,
+                               int64_t r, int64_t n_idx)
+{
+    if (r > 0) {
+        double bd = 0.0;
+        for (int64_t j = 0; j < r; j++)
+            bd += wrow[j] * z[j];
+        return bd;
+    }
+    double acc[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    int64_t k = 0;
+    for (; k + 8 <= n_idx; k += 8)
+        for (int u = 0; u < 8; u++)
+            acc[u] += wrow[k + u] * wk[k + u];
+    for (; k < n_idx; k++)
+        acc[0] += wrow[k] * wk[k];
+    return ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
 }
 
 /* A tile of pixels is prepared, then every grid row is scanned against the
@@ -1075,22 +1109,7 @@ static void grid_chunk(void *work, void *local, int64_t lo, int64_t hi)
             for (int64_t i = 0; i < m; i++) {
                 double *row = buf + i * slot, *wk = row + n_bins, *z = wk + 2 * n_bins;
                 double *tail = z + r;
-                double bd = 0.0;
-                if (r > 0) {
-                    for (int64_t j = 0; j < r; j++)
-                        bd += wrow[j] * z[j];
-                } else {
-                    /* eight partial sums so the compiler can vectorise; a different
-                     * rounding order, as numpy's BLAS has on the CPU path */
-                    double acc[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-                    int64_t k = 0;
-                    for (; k + 8 <= n_idx; k += 8)
-                        for (int u = 0; u < 8; u++)
-                            acc[u] += wrow[k + u] * wk[k + u];
-                    for (; k < n_idx; k++)
-                        acc[0] += wrow[k] * wk[k];
-                    bd = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
-                }
+                double bd = row_dot(wrow, wk, z, r, n_idx);
                 double cost = grid_cost(tail[0], bd, bbg);
                 if (tail[4] >= 0.0 && cost < tail[2]) {
                     tail[2] = cost;
@@ -1118,18 +1137,24 @@ static void grid_chunk(void *work, void *local, int64_t lo, int64_t hi)
  * (n_grid x n_idx) and the products are direct; bb its row norms; basis (n_grid x n_idx)
  * is the windowed basis, up (2 x n_idx) pinv([tvb, 1]).
  * returns 0, -1 bad arguments, -2 thread failure, -3 n_sync <= a pixel's photons */
-EXPORT int flimkit_c_grid_scan_1exp(
-    const void *stack, int64_t dtype, int64_t n_bins,
+static int grid_run(
+    chunk_fn fn, const void *stack, int64_t dtype, int64_t n_bins,
     const int64_t *pix, int64_t n_pix, const int64_t *idx, int64_t n_idx,
     const double *vt, int64_t r, const double *w, int64_t n_grid, const double *bb,
     const double *basis, const double *tvb, const double *up, int64_t has_tvb, double n_sync,
     int32_t *best, double *amp, double *tvb_out, double *bg,
-    double *numerator, double *expected, uint8_t *valid)
+    double *numerator, double *expected, uint8_t *valid,
+    const int32_t *count, const int32_t *cand, int64_t max_cand, float *work32, double *dsq)
 {
     if (dtype_ok(dtype) == 0 || n_idx < 1 || n_idx > n_bins || r < 0 || r > n_idx
-            || n_grid < 1 || n_grid > 2147483647)
+            || n_grid < 1 || n_grid > 2147483647 || max_cand < 0)
         return -1;
     grid_t g;
+    g.count = count;
+    g.cand = cand;
+    g.max_cand = max_cand;
+    g.work32 = work32;
+    g.dsq = dsq;
     g.stack = stack;
     g.dtype = dtype;
     g.n_bins = n_bins;
@@ -1156,10 +1181,116 @@ EXPORT int flimkit_c_grid_scan_1exp(
     g.pileup_failed = 0;
     g.tile = TILE_BYTES / (grid_slot(&g) * (int64_t)sizeof(double));
     g.tile = g.tile < 1 ? 1 : (g.tile > TILE ? TILE : g.tile);
-    int rc = parallel_for(grid_chunk, grid_local, &g, n_pix);
+    int rc = parallel_for(fn, grid_local, &g, n_pix);
     if (rc != 0)
         return rc;
     return g.pileup_failed == 1 ? -3 : 0;
+}
+
+EXPORT int flimkit_c_grid_scan_1exp(
+    const void *stack, int64_t dtype, int64_t n_bins,
+    const int64_t *pix, int64_t n_pix, const int64_t *idx, int64_t n_idx,
+    const double *vt, int64_t r, const double *w, int64_t n_grid, const double *bb,
+    const double *basis, const double *tvb, const double *up, int64_t has_tvb, double n_sync,
+    int32_t *best, double *amp, double *tvb_out, double *bg,
+    double *numerator, double *expected, uint8_t *valid)
+{
+    return grid_run(grid_chunk, stack, dtype, n_bins, pix, n_pix, idx, n_idx, vt, r, w, n_grid,
+                    bb, basis, tvb, up, has_tvb, n_sync, best, amp, tvb_out, bg, numerator,
+                    expected, valid, NULL, NULL, 0, NULL, NULL);
+}
+
+/* The screened scan's first half: each pixel's scanned vector (prep_pixel's
+ * work) in float32 for the GPU, and its squared norm; -1 for a refused pixel. */
+static void prep32_chunk(void *work, void *local, int64_t lo, int64_t hi)
+{
+    grid_t *g = (grid_t *)work;
+    int64_t n_bins = g->n_bins, n_idx = g->n_idx;
+    double *row = (double *)local, *wk = row + n_bins, *y = wk + n_bins, b;
+    for (int64_t p = lo; p < hi; p++) {
+        float *out = g->work32 + p * n_idx;
+        load_row(g->stack, g->dtype, g->pix[p], n_bins, row);
+        if (prep_pixel(row, n_bins, g->idx, n_idx, g->tvb, g->up, g->has_tvb, g->n_sync,
+                       wk, y, 1, g->dsq + p, &b) != 0) {
+            g->pileup_failed = 1;
+            g->dsq[p] = -1.0;
+            for (int64_t k = 0; k < n_idx; k++)
+                out[k] = 0.0f;
+            continue;
+        }
+        for (int64_t k = 0; k < n_idx; k++)
+            out[k] = (float)wk[k];
+    }
+}
+
+/* The second half: each pixel prepared again, its candidate rows (ascending)
+ * scored as the full scan scores them, every row when the GPU found more than
+ * max_cand, then finished as the full scan finishes. */
+static void rescore_chunk(void *work, void *local, int64_t lo, int64_t hi)
+{
+    grid_t *g = (grid_t *)work;
+    int64_t n_bins = g->n_bins, n_idx = g->n_idx, r = g->r;
+    double *row = (double *)local, *wk = row + n_bins, *y = wk + n_bins, *z = y + n_bins;
+    for (int64_t p = lo; p < hi; p++) {
+        double dsq, b;
+        load_row(g->stack, g->dtype, g->pix[p], n_bins, row);
+        if (prep_pixel(row, n_bins, g->idx, n_idx, g->tvb, g->up, g->has_tvb, g->n_sync,
+                       wk, y, 1, &dsq, &b) != 0) {
+            g->pileup_failed = 1;
+            continue;
+        }
+        if (r > 0)
+            project_pixel(g->vt, r, n_idx, wk, z, 1);
+        int64_t nc = g->count[p], all = nc > g->max_cand ? 1 : 0;
+        int64_t n_try = all == 1 ? g->n_grid : nc, g_best = 0;
+        double cost_best = INFINITY, bd_best = 0.0;
+        for (int64_t c = 0; c < n_try; c++) {
+            int64_t gi = all == 1 ? c : g->cand[p * g->max_cand + c];
+            double bd = row_dot(g->w + gi * (r > 0 ? r : n_idx), wk, z, r, n_idx);
+            double cost = grid_cost(dsq, bd, g->bb[gi]);
+            if (cost < cost_best) {
+                cost_best = cost;
+                bd_best = bd;
+                g_best = gi;
+            }
+        }
+        finish_pixel(row, g->idx, n_idx, y, 1, g_best, bd_best, g->bb, g->basis, g->tvb, g->up,
+                     g->has_tvb, b, g->best + p, g->amp + p, g->tvb_out + p, g->bg + p,
+                     g->numerator + p, g->expected + p, g->valid + p);
+    }
+}
+
+/* flimkit_c_grid_scan_1exp's preparation alone: work32 (n_pix x n_idx) and dsq. */
+EXPORT int flimkit_c_grid_prep32(
+    const void *stack, int64_t dtype, int64_t n_bins,
+    const int64_t *pix, int64_t n_pix, const int64_t *idx, int64_t n_idx,
+    const double *tvb, const double *up, int64_t has_tvb, double n_sync,
+    float *work32, double *dsq)
+{
+    return grid_run(prep32_chunk, stack, dtype, n_bins, pix, n_pix, idx, n_idx, NULL, 0, NULL, 1,
+                    NULL, NULL, tvb, up, has_tvb, n_sync, NULL, NULL, NULL, NULL, NULL, NULL,
+                    NULL, NULL, NULL, 0, work32, dsq);
+}
+
+/* flimkit_c_grid_scan_1exp over the candidate rows only: count[p] candidates in
+ * cand[p * max_cand ...], ascending; more than max_cand means every row. The
+ * result is the full scan's whenever the candidates hold every row it could pick. */
+EXPORT int flimkit_c_grid_rescore(
+    const void *stack, int64_t dtype, int64_t n_bins,
+    const int64_t *pix, int64_t n_pix, const int64_t *idx, int64_t n_idx,
+    const double *vt, int64_t r, const double *w, int64_t n_grid, const double *bb,
+    const double *basis, const double *tvb, const double *up, int64_t has_tvb, double n_sync,
+    int32_t *best, double *amp, double *tvb_out, double *bg,
+    double *numerator, double *expected, uint8_t *valid,
+    const int32_t *count, const int32_t *cand, int64_t max_cand)
+{
+    for (int64_t p = 0; p < n_pix; p++)
+        for (int64_t c = 0; c < count[p] && c < max_cand; c++)
+            if (cand[p * max_cand + c] < 0 || cand[p * max_cand + c] >= n_grid)
+                return -1;
+    return grid_run(rescore_chunk, stack, dtype, n_bins, pix, n_pix, idx, n_idx, vt, r, w, n_grid,
+                    bb, basis, tvb, up, has_tvb, n_sync, best, amp, tvb_out, bg, numerator,
+                    expected, valid, count, cand, max_cand, NULL, NULL);
 }
 
 /* FLIMKit's dist_reconvolution_model for scaled parameters p (centres, widths,
