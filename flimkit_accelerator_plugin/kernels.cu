@@ -31,7 +31,7 @@
 #define MAX_PP 36
 #define BLOCK 128
 
-extern "C" EXPORT int flimkit_cu_abi_version(void) { return 9; }
+extern "C" EXPORT int flimkit_cu_abi_version(void) { return 12; }
 
 extern "C" EXPORT int flimkit_cu_available(void)
 {
@@ -154,7 +154,8 @@ __device__ static double evaluate(const args_t a, const double *p, int b,
         double mm = m > 1e-12 ? m : 1e-12, di = a.data[(size_t)b * n + i];
         cost += di > 0.0 ? 2.0 * (mm - di + di * log(di / mm)) : 2.0 * mm;
         double w = sqrt(mm > 1.0 ? mm : 1.0);
-        double ri = (m - di) / w;
+        /* the deviance's exact slope times w, as FLIMKit's nb_freetau */
+        double ri = (m > 1e-12 ? (di > 0.0 ? 1.0 - di / mm : 1.0) : 0.0) * w;
         if (want_jac) {
             for (int j = 0; j < ne; j++) {
                 jq[j] = p[ne + j] * z[j] * drdt[j] / w;
@@ -342,12 +343,15 @@ extern "C" EXPORT int flimkit_cu_free_tau(
     const double *data, const double *w_data, const double *bg,
     int64_t n_pix, int64_t n_bins, int64_t n_exp,
     const double *irf, const int64_t *idx, int64_t n_fit, double dt, double period_bins,
+    const double *tvb, int64_t has_tvb, double n_sync_model,
     const double *p0, const double *lo, const double *hi,
     int64_t max_iter, double tol,
     double *out_p, double *out_cost, int32_t *out_iter,
     double *numerator, double *expected, uint8_t *valid)
 {
-    if (n_exp < 1 || n_exp > MAX_EXP || n_bins < 2 || n_fit < 1 || n_pix < 1)
+    /* the same arguments as flimkit_c_free_tau; a TVB or pile-up in the model is C only */
+    if (n_exp < 1 || n_exp > MAX_EXP || n_bins < 2 || n_fit < 1 || n_pix < 1
+            || has_tvb == 1 || n_sync_model > 0.0)
         return -1;
     int rc = 0;
     size_t cells = (size_t)n_pix * (size_t)n_bins;

@@ -16,9 +16,9 @@ except ImportError:
     get_setting = None
     register_setting = None
 
-__version__ = '0.6.0'
+__version__ = '0.9.0'
 FLIMKIT_PLUGIN_API = 1
-ABI_VERSION = 9
+ABI_VERSION = 12
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEVICE_SETTING = 'accelerator.device'
 DEVICE_LABEL = 'Accelerator add-on fits on'
@@ -145,7 +145,7 @@ def load_cuda_library(path=None):
     i32p = np.ctypeslib.ndpointer(np.int32, flags='C_CONTIGUOUS')
     i64 = ctypes.c_int64
     f = ctypes.c_double
-    lib.flimkit_cu_free_tau.argtypes = [f64, f64, f64, i64, i64, i64, f64, i64p, i64, f, f,
+    lib.flimkit_cu_free_tau.argtypes = [f64, f64, f64, i64, i64, i64, f64, i64p, i64, f, f, f64, i64, f,
                                         f64, f64, f64, i64, f, f64, f64, i32p, f64, f64, u8]
     lib.flimkit_cu_free_tau.restype = ctypes.c_int
     f32 = np.ctypeslib.ndpointer(np.float32, flags='C_CONTIGUOUS')
@@ -186,12 +186,25 @@ def load_library(path=None):
     lib.flimkit_c_fixed_tau_poisson.argtypes = [f32, i64, i64, f64, i64, i64, f,
                                                 f64, f64, f64, f64, u8]
     lib.flimkit_c_fixed_tau_poisson.restype = ctypes.c_int
-    lib.flimkit_c_free_tau.argtypes = [f64, f64, f64, i64, i64, i64, f64, i64p, i64, f, f,
+    lib.flimkit_c_free_tau.argtypes = [f64, f64, f64, i64, i64, i64, f64, i64p, i64, f, f, f64, i64, f,
                                        f64, f64, f64, i64, f, f64, f64, i32p, f64, f64, u8]
     lib.flimkit_c_free_tau.restype = ctypes.c_int
+    lib.flimkit_c_free_tau_prep.argtypes = [vp, i64, i64, i64p, i64, i64, f, f64, f64, f64]
+    lib.flimkit_c_free_tau_prep.restype = ctypes.c_int
+    lib.flimkit_c_dist_model.argtypes = [f64, f64, i64, i64, f64, i64, f, f, f, i64, f64]
+    lib.flimkit_c_dist_model.restype = ctypes.c_int
+    lib.flimkit_c_dist_fit.argtypes = [vp, i64, i64, i64p, i64, i64p, i64, f64, i64, f, f, i64,
+                                       i64, f64, f64, f64, f64, i64, f, f, f64, f64, i32p,
+                                       f64, f64, u8]
+    lib.flimkit_c_dist_fit.restype = ctypes.c_int
+    lib.flimkit_c_summed_cost.argtypes = [f64, i64, i64, i64, f64, f64, i64, i64, i64p, i64, f, f, f,
+                                          i64, i64, i64, vp, i64, f, i64, vp, f64]
+    lib.flimkit_c_summed_cost.restype = ctypes.c_int
     return lib
 
 MAX_EXP = 3
+# the C free-lifetime fit takes up to six; CUDA and the other kernels three
+FREE_MAX_EXP = 6
 
 
 DTYPES = {np.dtype('float32'): 0, np.dtype('float64'): 1,
@@ -416,6 +429,128 @@ class CKernels(PluginBackend):
             progress_callback(valid_idx.size, valid_idx.size)
         return maps
 
+    def summed_de_cost(self, decay, irf_prompt, fit_idx, tcspc_res, n_bins, n_exp, bg_fixed,
+                       has_tail, fit_bg, fit_sigma, cost_function='poisson', weights=None,
+                       tvb_profile=None, fit_tvb=False, n_sync=None, rep_period_s=None, **kwargs):
+        # models.py _DECostPoissonLogTau / _DECostLogTau for a whole DE population at once
+        from flimkit.FLIM.models import period_grid_bins
+        if n_exp < 1 or n_exp > FREE_MAX_EXP or cost_function not in ('poisson', 'chi2'):
+            return None
+        try:
+            n_grid = period_grid_bins(rep_period_s, tcspc_res, n_bins)
+        except ValueError:
+            return None
+        decay = np.ascontiguousarray(decay, dtype=np.float64)
+        prompt = np.ascontiguousarray(irf_prompt, dtype=np.float64)
+        idx = np.ascontiguousarray(fit_idx, dtype=np.int64)
+        if decay.shape != (n_bins,) or prompt.shape != (n_bins,) or idx.size == 0:
+            return None
+        tvb = None
+        if tvb_profile is not None:
+            tvb = np.ascontiguousarray(tvb_profile, dtype=np.float64)
+            if tvb.shape != (n_bins,):
+                return None
+        w = None
+        if cost_function == 'chi2':
+            w = np.ascontiguousarray(weights, dtype=np.float64)
+            if w.shape != idx.shape:
+                return None
+        n_par = 2 * n_exp + 1 + int(fit_sigma) + int(fit_bg) + int(fit_tvb) + 2 * int(has_tail)
+        period = float(rep_period_s) if rep_period_s else 0.0
+        lib = self._lib
+
+        def cost(X):
+            X = np.asarray(X, dtype=np.float64)
+            one = X.ndim == 1
+            P = np.ascontiguousarray(X.reshape(n_par, -1).T)
+            out = np.empty(P.shape[0])
+            rc = lib.flimkit_c_summed_cost(
+                P, P.shape[0], n_par, n_exp, decay, prompt, n_bins, n_grid, idx, idx.size,
+                float(tcspc_res), period, float(bg_fixed), int(has_tail), int(fit_bg),
+                int(fit_sigma), None if tvb is None else tvb.ctypes.data, int(fit_tvb),
+                float(n_sync) if n_sync else 0.0, int(cost_function == 'chi2'),
+                None if w is None else w.ctypes.data, out)
+            if rc != 0:
+                raise RuntimeError('the add-on summed cost failed (' + str(rc) + ')')
+            return out[0] if one == True else out
+        return cost
+
+    def batch_dist_fit(self, stack, irf, tcspc_res, n_bins, n_components, dist_type, p0, lo, hi,
+                       unit, min_photons, progress_callback=None, fit_idx=None, rep_period_s=None,
+                       **kwargs):
+        # fitters.py:1881-1975: every pixel fitted in C on the stack in place
+        n_comp = int(n_components)
+        if n_comp < 1 or n_comp > MAX_EXP:
+            return None
+        ny, nx, n_stack = stack.shape
+        win = fit_window(fit_idx, n_stack)
+        idx = np.arange(n_stack, dtype=np.int64) if win is None else np.ascontiguousarray(win, dtype=np.int64)
+        irf = np.ascontiguousarray(irf, dtype=np.float64)
+        p0, lo, hi, unit = [np.ascontiguousarray(v, dtype=np.float64) for v in (p0, lo, hi, unit)]
+        if irf.ndim != 1 or irf.size < n_stack or any(v.shape != (3 * n_comp,) for v in (p0, lo, hi, unit)):
+            return None
+        if (lo < hi).all() == False:
+            # SciPy refuses these bounds and the CPU leaves every pixel empty
+            return None
+        image = self._image(stack, min_photons)
+        if image is None:
+            return None
+        flat, intensity, valid_idx = image
+        if flat.dtype == np.float64:
+            # the CPU reads the stack as float32 (fitters.py:1885)
+            flat = np.ascontiguousarray(flat, dtype=np.float32)
+        maps = dict(intensity=intensity)
+        for key in ('tau_mean_amp', 'tau_mean_int', 'chi2_r', 'calibrated_chi2_r'):
+            maps[key] = np.full((ny, nx), np.nan)
+        for i in range(n_comp):
+            for key in ('tau_center_', 'width_', 'alpha_', 'frac_'):
+                maps[key + str(i + 1)] = np.full((ny, nx), np.nan)
+        n = valid_idx.size
+        if n == 0:
+            return maps
+        pix = np.ascontiguousarray(valid_idx, dtype=np.int64)
+        out_p = np.zeros((n, 3 * n_comp))
+        cost = np.zeros(n)
+        nfev = np.zeros(n, dtype=np.int32)
+        numerator = np.zeros(n)
+        expected = np.zeros(n)
+        valid = np.zeros(n, dtype=np.uint8)
+        # SciPy's least_squares settings on the CPU path: max_nfev 500, ftol and xtol 1e-8.
+        # In blocks, so the progress bar moves: a pixel takes milliseconds.
+        block = max(1024, n // 100)
+        for lo_px in range(0, n, block):
+            hi_px = min(n, lo_px + block)
+            rc = self._lib.flimkit_c_dist_fit(
+                flat.ctypes.data, DTYPES[flat.dtype], n_stack, pix[lo_px:hi_px], hi_px - lo_px,
+                idx, idx.size, irf, irf.size, float(tcspc_res),
+                float(rep_period_s) if rep_period_s else 0.0, n_comp,
+                0 if dist_type == 'gaussian' else 1, p0, lo, hi, unit, 500, 1e-8, 1e-8,
+                out_p[lo_px:hi_px], cost[lo_px:hi_px], nfev[lo_px:hi_px], numerator[lo_px:hi_px],
+                expected[lo_px:hi_px], valid[lo_px:hi_px])
+            if rc != 0:
+                return None
+            if progress_callback is not None and hi_px < n:
+                progress_callback(hi_px, n)
+        sol = out_p * unit
+        tau_cs = sol[:, :n_comp]
+        ws = sol[:, n_comp:2 * n_comp]
+        amps = sol[:, 2 * n_comp:]
+        fracs = amps / np.maximum(amps.sum(axis=1), 1e-30)[:, None]
+        maps['tau_mean_amp'].flat[pix] = (fracs * tau_cs).sum(axis=1) * 1e9
+        maps['tau_mean_int'].flat[pix] = ((amps * tau_cs ** 2).sum(axis=1)
+                                          / np.maximum((amps * tau_cs).sum(axis=1), 1e-30)) * 1e9
+        maps['chi2_r'].flat[pix] = numerator / distribution_dof(idx.size, n_comp, False)
+        maps['calibrated_chi2_r'].flat[pix] = calibrated_from_terms(numerator, expected,
+                                                                    valid.astype(bool))
+        for i in range(n_comp):
+            maps['tau_center_' + str(i + 1)].flat[pix] = tau_cs[:, i] * 1e9
+            maps['width_' + str(i + 1)].flat[pix] = ws[:, i] * 1e9
+            maps['alpha_' + str(i + 1)].flat[pix] = amps[:, i]
+            maps['frac_' + str(i + 1)].flat[pix] = fracs[:, i]
+        if progress_callback is not None:
+            progress_callback(n, n)
+        return maps
+
     def batch_fixed_tau(self, stack, A, taus_fixed, min_photons, correct_pileup,
                         n_sync_px, progress_callback=None, tvb_profile=None,
                         fit_tvb=False, fit_idx=None, estimator='nnls', **kwargs):
@@ -531,28 +666,20 @@ class CKernels(PluginBackend):
                            n_steps=50, lr=None, tvb_profile=None, fit_tvb=False,
                            fit_idx=None, n_sync_model=None, progress_callback=None,
                            max_iter=200, tol=1e-8, rep_period_s=None, bg_per_pixel=None, **kwargs):
-        if n_exp < 1 or n_exp > MAX_EXP or n_sync_model is not None or \
-                (fit_tvb == True and tvb_profile is not None):
+        if n_exp < 1 or n_exp > FREE_MAX_EXP:
             return None
+        with_tvb = fit_tvb == True and tvb_profile is not None
         ny, nx, n_bins = stack.shape
-        flat = stack.reshape(ny * nx, n_bins)
-        valid_idx = np.flatnonzero(flat.sum(axis=1) >= min_photons)
+        if with_tvb == True and np.size(tvb_profile) != n_bins:
+            # the kernel reads the profile at every fitted bin
+            return None
+        flat = flat_image(stack)
+        # as FLIMKit's numba path selects pixels: the sum in the stack's own dtype
+        valid_idx = np.flatnonzero(stack.reshape(ny * nx, n_bins).sum(axis=1) >= min_photons)
         maps = self._init_maps(ny, nx, n_exp, intensity=stack.sum(axis=2),
                                taus_fixed_ns=taus_init * 1e9, free_tau=True)
         if valid_idx.size == 0:
             return maps
-        raw = np.ascontiguousarray(flat[valid_idx], dtype=np.float64)
-        data = raw
-        if correct_pileup == True and n_sync_px > 0:
-            from flimkit.FLIM.fit_tools import coates_pileup_correction
-            data = np.ascontiguousarray(
-                [coates_pileup_correction(row, n_sync_px) for row in raw], dtype=np.float64)
-        if bg_per_pixel is not None:
-            bg = np.full(data.shape[0], float(bg_per_pixel))
-        else:
-            bg = np.ascontiguousarray(
-                self._estimate_bg_batch(data.astype(np.float32),
-                                        np.ones(data.shape[0], dtype=bool)), dtype=np.float64)
         win = fit_window(fit_idx, n_bins)
         idx = np.arange(n_bins) if win is None else win
         idx = np.ascontiguousarray(idx, dtype=np.int64)
@@ -564,33 +691,60 @@ class CKernels(PluginBackend):
             from flimkit.FLIM.models import period_grid_bins
             n_grid = period_grid_bins(rep_period_s, tcspc_res, n_bins)
             period_bins = float(rep_period_s) / float(tcspc_res)
-            pad = ((0, 0), (0, n_grid - n_bins))
-            data = np.ascontiguousarray(np.pad(data, pad))
-            raw = np.ascontiguousarray(np.pad(raw, pad))
             irf = np.ascontiguousarray(np.pad(irf, (0, n_grid - n_bins)))
-        amp_hi = float(raw.max()) * 10.0
+        # raw counts, the fitted decay (pile-up corrected) and its background, in C
+        # from the stack in place, zero-padded to the period grid
+        n = valid_idx.size
+        pix = np.ascontiguousarray(valid_idx, dtype=np.int64)
+        n_sync = float(n_sync_px) if (correct_pileup == True and n_sync_px > 0) else 0.0
+        raw = np.empty((n, n_grid))
+        data = np.empty((n, n_grid)) if n_sync > 0.0 else raw
+        bg = np.empty(n)
+        rc = self._lib.flimkit_c_free_tau_prep(flat.ctypes.data, DTYPES[flat.dtype], n_bins, pix, n,
+                                               n_grid, n_sync, data, raw, bg)
+        if rc == -3:
+            raise ValueError('coates_pileup_correction needs the excitation-pulse count N_sync; '
+                             'N_sync must exceed the photon count.')
+        if rc != 0:
+            return None
+        if bg_per_pixel is not None:
+            bg = np.full(n, float(bg_per_pixel))
+        # FLIMKit starts and bounds the amplitudes from the whole image's maximum
+        top = float(stack.max())
+        amp_hi = top * 10.0
         p0 = np.ascontiguousarray(
-            np.concatenate([taus_init / TAU_FIT_UNIT_S,
-                            np.full(n_exp, float(raw.max()) / n_exp)]), dtype=np.float64)
+            np.concatenate([taus_init / TAU_FIT_UNIT_S, np.full(n_exp, top / n_exp)]), dtype=np.float64)
         lo = np.ascontiguousarray(
             [float(tau_min_s) / TAU_FIT_UNIT_S] * n_exp + [0.0] * n_exp, dtype=np.float64)
         hi = np.ascontiguousarray(
             [float(tau_max_s) / TAU_FIT_UNIT_S] * n_exp + [amp_hi] * n_exp, dtype=np.float64)
-        n = data.shape[0]
-        out_p = np.empty((n, 2 * n_exp))
+        tvb = np.zeros(1)
+        if with_tvb == True:
+            # fitters.py: a TVB scale from 0 to the brightest pixel's photons, started at
+            # the image's maximum, and no constant background
+            tvb = np.ascontiguousarray(tvb_profile, dtype=np.float64)
+            p0 = np.append(p0, top)
+            lo = np.append(lo, 0.0)
+            hi = np.append(hi, float(stack.sum(axis=2).max()))
+        n_model = float(n_sync_model) if n_sync_model is not None else 0.0
+        n_par = p0.size
+        out_p = np.empty((n, n_par))
         out_cost = np.empty(n)
         out_iter = np.empty(n, dtype=np.int32)
         numerator = np.empty(n)
         expected = np.empty(n)
         valid = np.empty(n, dtype=np.uint8)
-        cu_fn = None if self._cuda is None else self._cuda.flimkit_cu_free_tau
+        # the CUDA kernel has neither a TVB, pile-up in the model nor more than three
+        plain = with_tvb == False and n_model == 0.0 and n_exp <= MAX_EXP
+        cu_fn = None if (self._cuda is None or plain == False) else self._cuda.flimkit_cu_free_tau
 
         def call(fn, a0, a1):
             return fn(data[a0:a1], raw[a0:a1], bg[a0:a1], a1 - a0, n_grid, n_exp, irf, idx,
-                      idx.size, dt, period_bins, p0, lo, hi, max_iter, tol, out_p[a0:a1],
+                      idx.size, dt, period_bins, tvb, 1 if with_tvb == True else 0, n_model,
+                      p0, lo, hi, max_iter, tol, out_p[a0:a1],
                       out_cost[a0:a1], out_iter[a0:a1], numerator[a0:a1], expected[a0:a1],
                       valid[a0:a1])
-        rc = self._run('free-tau', ('free-tau', n_exp, n_grid, idx.size, period_bins > 0), n,
+        rc = self._run('free-tau', ('free-tau', n_exp, n_grid, idx.size, period_bins > 0, plain), n,
                        self._lib.flimkit_c_free_tau, cu_fn, call)
         if rc != 0:
             return None
@@ -599,13 +753,17 @@ class CKernels(PluginBackend):
         order = np.argsort(taus, axis=1)
         taus = np.take_along_axis(taus, order, 1) * TAU_FIT_UNIT_S
         amps = np.take_along_axis(amps, order, 1)
-        ok = valid.astype(bool) & np.all(np.isfinite(out_p), axis=1)
+        # FLIMKit leaves a pixel whose amplitudes sum to zero or less empty
+        ok = valid.astype(bool) & np.all(np.isfinite(out_p), axis=1) & (amps.sum(axis=1) > 0)
         dof = max(idx.size - 2 * n_exp, 1)
         calibrated = calibrated_from_terms(numerator, expected, ok)
         self._scatter_free_tau(
             maps, valid_idx=valid_idx[ok], taus_s=taus[ok], amps=amps[ok],
             chi2_r=numerator[ok] / dof, calibrated_values=calibrated[ok],
             ny=ny, nx=nx, n_exp=n_exp)
+        if with_tvb == True:
+            maps['tvb_scale'] = np.full((ny, nx), np.nan)
+            maps['tvb_scale'].flat[valid_idx[ok]] = out_p[ok, 2 * n_exp]
         if progress_callback is not None:
             progress_callback(valid_idx.size, valid_idx.size)
         return maps
