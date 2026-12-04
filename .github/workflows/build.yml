@@ -59,10 +59,11 @@ jobs:
       - name: Load the native library and call it
         run: |
           python - <<'PY'
-          import ctypes
+          import ctypes, re
           lib = ctypes.CDLL('out/linux-x86_64/libflimkit_accelerator.so')
           print('abi', lib.flimkit_c_abi_version(), 'threads', lib.flimkit_c_threads())
-          assert lib.flimkit_c_abi_version() == 5
+          want = int(re.search(r'^ABI_VERSION = (\d+)', open('flimkit_accelerator_plugin/__init__.py').read(), re.M).group(1))
+          assert lib.flimkit_c_abi_version() == want, (lib.flimkit_c_abi_version(), want)
           PY
       - name: Drop any target that did not build
         run: find out -type d -empty -delete
@@ -85,10 +86,11 @@ jobs:
       - name: Load it and call it
         run: |
           python3 - <<'PY'
-          import ctypes
+          import ctypes, re
           lib = ctypes.CDLL('out/macos-universal2/libflimkit_accelerator.dylib')
           print('abi', lib.flimkit_c_abi_version(), 'threads', lib.flimkit_c_threads())
-          assert lib.flimkit_c_abi_version() == 5
+          want = int(re.search(r'^ABI_VERSION = (\d+)', open('flimkit_accelerator_plugin/__init__.py').read(), re.M).group(1))
+          assert lib.flimkit_c_abi_version() == want, (lib.flimkit_c_abi_version(), want)
           PY
       - uses: actions/upload-artifact@v4
         with:
@@ -100,7 +102,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # ubuntu-latest moved to 26.04, which NVIDIA's CUDA 12.6 apt repository does
+          # not cover, so the toolkit install failed; 24.04 is covered.
+          - os: ubuntu-24.04
             slug: linux-x86_64
             out: libflimkit_accelerator_cuda.so
             pic: -Xcompiler -fPIC
