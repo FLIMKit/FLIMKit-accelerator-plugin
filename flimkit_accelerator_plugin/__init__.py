@@ -639,7 +639,9 @@ class CKernels(PluginBackend):
         win = fit_window(fit_idx, n_bins)
         idx = np.arange(n_bins, dtype=np.int64) if win is None else np.ascontiguousarray(win, dtype=np.int64)
         if estimator == 'poisson':
-            decay = np.ascontiguousarray(flat[np.ix_(valid_idx, idx)], dtype=np.float32)
+            # whole rows copy several times faster than the same bins through np.ix_
+            rows = flat[valid_idx] if win is None else flat[np.ix_(valid_idx, idx)]
+            decay = np.ascontiguousarray(rows, dtype=np.float32)
             A_used = np.ascontiguousarray(A[idx], dtype=np.float64)
             return self._fixed_tau_poisson(maps, valid_idx, decay, A_used, taus_fixed,
                                            ny, nx, progress_callback, kwargs)
