@@ -53,7 +53,7 @@ That needs a C compiler:
 
 - **Linux:** gcc or clang.
 - **macOS:** the Xcode command line tools.
-- **Windows:** `pip install ziglang`, which carries its own C compiler and Windows C runtime, so Visual Studio is not needed. MSVC works too. Zig's first Windows build takes a few minutes while it builds that runtime, and seconds after.
+- **Windows:** `pip install ziglang`, which carries its own C compiler and Windows C runtime, so Visual Studio is not needed. MSVC works too. Zig's first Windows build takes a few minutes while it builds that runtime, and seconds after. The CUDA kernel is different: nvcc on Windows only compiles through MSVC, so building it needs Visual Studio Build Tools with "Desktop development with C++", in a version your CUDA supports. `build.py` finds Visual Studio itself when `cl` is not on PATH. Without it, take the prebuilt CUDA library from the release.
 - **CUDA, optional:** nvcc from the CUDA toolkit (see [CUDA requirements](#cuda-requirements)). `build.py` looks for it on PATH, then in `CUDA_PATH`, `CUDA_HOME`, `/usr/local/cuda` and `/opt/cuda`, builds the GPU kernel when it finds it and skips it otherwise. `--no-cuda` skips it anyway. It compiles for the compute capabilities `nvidia-smi` reports for every card in the machine, or for the list in `CUDA_ARCHS` (`8.6,7.5`); without either it uses nvcc's default.
 
 The threads are pthreads, so there is no OpenMP flag and no Python headers are needed. `FLIMKIT_C_THREADS` caps the pool at run time.

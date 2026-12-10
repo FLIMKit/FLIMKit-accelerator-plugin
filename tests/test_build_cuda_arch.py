@@ -74,3 +74,35 @@ def test_the_c_and_cuda_sources_carry_the_same_abi():
     cu = re.search(r'flimkit_cu_abi_version\(void\) \{ return (\d+); \}', (pkg / 'kernels.cu').read_text())
     init = re.search(r'^ABI_VERSION = (\d+)', (pkg / '__init__.py').read_text(), re.M)
     assert c.group(1) == cu.group(1) == init.group(1)
+
+def test_the_msvc_environment_is_read_from_set_output():
+    out = 'Path=C:\\VC\\bin;C:\\Windows\nINCLUDE=C:\\VC\\include\n\nnot a variable\n'
+    assert build.parse_set_output(out) == {'Path': 'C:\\VC\\bin;C:\\Windows', 'INCLUDE': 'C:\\VC\\include'}
+
+def test_windows_without_msvc_skips_cuda_and_says_why(monkeypatch, capsys):
+    monkeypatch.setattr(build.sys, 'platform', 'win32')
+    monkeypatch.setattr(build, 'find_nvcc', lambda: 'nvcc.exe')
+    monkeypatch.setattr(build, 'nvcc_version', lambda nvcc: (11, 2))
+    monkeypatch.setattr(build, 'cuda_arch_flags', lambda minimum=(0, 0): [])
+    monkeypatch.setattr(build.shutil, 'which', lambda name, path=None: None)
+    monkeypatch.setattr(build, 'msvc_env', lambda: None)
+    monkeypatch.setattr(build.subprocess, 'run', lambda *a, **k: (_ for _ in ()).throw(AssertionError('nvcc should not run')))
+    assert build.build_cuda() is None
+    out = capsys.readouterr().out
+    assert 'cl.exe' in out
+    assert 'Desktop development with C++' in out
+
+def test_windows_cuda_build_uses_the_msvc_environment(monkeypatch, tmp_path):
+    monkeypatch.setattr(build.sys, 'platform', 'win32')
+    monkeypatch.setattr(build, 'find_nvcc', lambda: 'nvcc.exe')
+    monkeypatch.setattr(build, 'nvcc_version', lambda nvcc: (12, 4))
+    monkeypatch.setattr(build, 'cuda_arch_flags', lambda minimum=(0, 0): [])
+    monkeypatch.setattr(build.shutil, 'which', lambda name, path=None: None)
+    monkeypatch.setattr(build, 'msvc_env', lambda: {'Path': 'C:\\VC\\bin'})
+    seen = []
+    def fake_run(cmd, env=None):
+        seen.append(env)
+        return SimpleNamespace(returncode=1)
+    monkeypatch.setattr(build.subprocess, 'run', fake_run)
+    assert build.build_cuda() is None
+    assert seen == [{'Path': 'C:\\VC\\bin'}]

@@ -133,6 +133,31 @@ def find_nvcc():
             return root + os.sep + 'bin' + os.sep + name
     return None
 
+def parse_set_output(out):
+    env = {}
+    for line in out.splitlines():
+        if '=' in line and not line.startswith('='):
+            key, value = line.split('=', 1)
+            env[key] = value
+    return env
+
+def msvc_env():
+    vswhere = (os.environ.get('ProgramFiles(x86)') or 'C:\\Program Files (x86)') + '\\Microsoft Visual Studio\\Installer\\vswhere.exe'
+    if not os.path.isfile(vswhere):
+        return None
+    found = subprocess.run([vswhere, '-latest', '-products', '*', '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property', 'installationPath'], capture_output=True, text=True)
+    root = found.stdout.strip().splitlines()[0] if found.stdout.strip() else ''
+    bat = root + '\\VC\\Auxiliary\\Build\\vcvars64.bat'
+    if root == '' or not os.path.isfile(bat):
+        return None
+    print('Found Visual Studio at ' + root + ', loading its compiler for nvcc')
+    out = subprocess.run('cmd /s /c ""' + bat + '" >nul && set"', capture_output=True, text=True)
+    env = parse_set_output(out.stdout)
+    path = env.get('Path') or env.get('PATH')
+    if out.returncode != 0 or shutil.which('cl', path=path) is None:
+        return None
+    return env
+
 def build_cuda():
     out = PKG + os.sep + cuda_target()
     nvcc = find_nvcc()
@@ -148,6 +173,16 @@ def build_cuda():
         print('No card in this machine is supported by this CUDA, skipping the CUDA kernel. '
               'The add-on fits on the CPU.')
         return None
+    env = None
+    if sys.platform == 'win32' and shutil.which('cl') is None:
+        env = msvc_env()
+        if env is None:
+            print('nvcc on Windows compiles through MSVC (cl.exe), and none was found. Zig builds the CPU kernel '
+                  'but nvcc cannot use it. Install Visual Studio Build Tools with "Desktop development with C++", '
+                  'in a version this CUDA supports (CUDA 11.2 needs Visual Studio 2019 or older, 2022 needs '
+                  'CUDA 11.6 or newer), or take the prebuilt CUDA library from the release. '
+                  'The add-on fits on the CPU.')
+            return None
     base = [nvcc, '-O3', '-shared', '-o', out]
     if sys.platform != 'win32':
         base += ['-Xcompiler', '-fPIC']
@@ -157,13 +192,14 @@ def build_cuda():
     attempts.append(base + [CU_SRC])
     for i, cmd in enumerate(attempts):
         print('$ ' + ' '.join(cmd))
-        if subprocess.run(cmd).returncode == 0:
+        if subprocess.run(cmd, env=env).returncode == 0:
             break
         if i + 1 < len(attempts):
             print('  GPU arch flags did not work for this CUDA install, '
                   'building for the toolkit default instead')
     else:
-        print('CUDA build failed, leaving the add-on on the CPU kernel.')
+        hint = ' If nvcc said the Visual Studio version is unsupported, this CUDA is older than that Visual Studio.' if env is not None else ''
+        print('CUDA build failed, leaving the add-on on the CPU kernel.' + hint)
         return None
     lib = ctypes.CDLL(out)
     print('Built ' + out + ' (device present: '
